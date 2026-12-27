@@ -60,7 +60,7 @@ The message is sent right after Sonarr imports the file. If Jellyfin shows the e
 1. **Check it by hand.** In Sonarr, open an airing show, run Interactive Search for the season and grab the updated release despite the red mark. If the new episode gets imported, the service will work too.
 2. **qBittorrent: turn off "Keep incomplete torrents in".** Otherwise the new torrent won't find the existing files and downloads the whole season again.
 3. **qBittorrent WebUI login** is needed to remove old torrent versions. Without `QBIT_URL` the service still works, but old versions have to be removed by hand.
-4. **Telegram details** are in Seerr: Settings → Notifications → Telegram, fields Bot Authentication Token and Chat ID.
+4. **Telegram details** are in Seerr: Settings → Notifications → Telegram, fields Bot Authorization Token and Chat ID.
 
 ## Install
 
@@ -94,7 +94,7 @@ Image tags: `latest` follows `main`; `git tag v1.2.0 && git push origin v1.2.0` 
 
 Copy the service from `docker-compose.yml` into the compose file that runs `sonarr` and `qbittorrent`:
 
-- replace `your-github-user` in `image` with your GitHub username in lowercase;
+- `image` points at `ghcr.io/mike-zaz/sonarr-ongoing-updater`; for your own fork, put your GitHub username there in lowercase;
 - fill in the Sonarr API key (Settings → General → API Key), the qBittorrent login and the Telegram details;
 - if your services are named differently, adjust `sonarr` and `qbittorrent` in the URLs. If qBittorrent runs behind gluetun, use `http://gluetun:8080`.
 
@@ -160,17 +160,21 @@ and update with `docker compose up -d --build sonarr-ongoing-updater`.
 | `EXTRA_OVERRIDABLE_REJECTIONS` | empty | Extra Sonarr rejection texts to ignore, comma separated |
 | `SEARCH_TIMEOUT_SECONDS` | 300 | Timeout for a search through Prowlarr |
 | `GRAB_WAIT_SECONDS` | 90 | How long to wait for the torrent to appear in qBittorrent |
+| `STARTUP_WAIT_SECONDS` | 300 | How long to wait at startup for Sonarr, and then for qBittorrent, to answer |
 | `LOG_LEVEL` | INFO | DEBUG shows every decision |
 
 ## What it won't do
 
 - Override rejections for quality, language, size, seeders, the blocklist, the queue or grab history.
+- Exceed Sonarr's size limit per episode. When Sonarr counts too few episodes in a release (see Limitations), its limit is scaled to the real number.
 - Grab the same version of a release twice. It compares the size with Sonarr's history and its own `state.json`, so nothing happens until the tracker actually updates the release.
 - Touch seasons that have finished airing. Sonarr grabs those as full season packs on its own.
 
 ## Limitations
 
 - Episode numbers come from Sonarr's parser. For releases Sonarr sees as a full season they are read from the title: `S01E01-06`, `Серии: 1-6 из 10`, `серії 1-8 з 12`, `[1-4 of 8]` and similar. Absolute anime numbering is not recognised in titles.
+- Sonarr reads `S1E1-2`, the form Prowlarr gives Toloka torrents, as episode 1 only. The service takes the full range from the title and names every episode when it grabs, because Sonarr imports only the episodes listed in the grab.
+- Releases Sonarr can't match to a series (`Unknown Series`) are skipped, for example titles that start with the Ukrainian name. For Toloka, turn on **Strip Cyrillic Letters** in the Prowlarr indexer.
 - If the uploader renames the root folder when updating the torrent, qBittorrent downloads the whole season again. The service then leaves the old version alone and logs a warning.
 - Tested against mock Sonarr v4, qBittorrent and Telegram APIs. Run it with `DRY_RUN` on a real server first.
 

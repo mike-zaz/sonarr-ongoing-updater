@@ -30,6 +30,7 @@ Only the Python standard library is used.
 from __future__ import annotations
 
 import argparse
+import http.client
 import http.cookiejar
 import json
 import logging
@@ -43,7 +44,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 log = logging.getLogger("ongoing-updater")
 UTC = timezone.utc
@@ -174,6 +175,7 @@ class Config:
         self.other_release_after_hours = _env_int("OTHER_RELEASE_AFTER_HOURS", 0)
         self.search_timeout = _env_int("SEARCH_TIMEOUT_SECONDS", 300)
         self.grab_wait = _env_int("GRAB_WAIT_SECONDS", 90)
+        self.startup_wait = _env_int("STARTUP_WAIT_SECONDS", 300)
         self.state_file = _env("STATE_FILE", "/data/state.json")
         self.telegram_token = _env("TELEGRAM_BOT_TOKEN") or ""
         self.telegram_chat_ids = [c.strip() for c in (_env("TELEGRAM_CHAT_ID") or "").split(",")
@@ -193,6 +195,19 @@ class Config:
 
 class ApiError(Exception):
     pass
+
+
+class Unreachable(ApiError):
+    """No usable answer: the service is starting, restarting or down. Worth retrying."""
+
+
+# urllib wraps failures to connect in URLError (an OSError), but lets failures while
+# waiting for the reply through as they are: connection reset, dropped, timed out.
+NETWORK_ERRORS = (OSError, http.client.HTTPException)
+
+
+def network_reason(exc: Exception):
+    return getattr(exc, "reason", None) or str(exc) or type(exc).__name__
 
 
 class Sonarr:
@@ -217,12 +232,16 @@ class Sonarr:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:400].decode("utf-8", "replace")
-            raise ApiError(f"Sonarr {method} /{path}: HTTP {exc.code} {detail}") from None
-        except urllib.error.URLError as exc:
-            raise ApiError(f"Sonarr недоступний ({self.url}): {exc.reason}") from None
+            kind = Unreachable if exc.code in (502, 503, 504) else ApiError
+            raise kind(f"Sonarr {method} /{path}: HTTP {exc.code} {detail}") from None
+        except NETWORK_ERRORS as exc:
+            raise Unreachable(f"Sonarr недоступний ({self.url}): {network_reason(exc)}") from None
         if not raw.strip():
             return None
-        return json.loads(raw)
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise ApiError(f"Sonarr {method} /{path}: відповідь не JSON, перевірте SONARR_URL") from None
 
     def _paged(self, path: str, params: dict, page_size: int = 250) -> list:
         records: list = []
@@ -265,10 +284,12 @@ class Sonarr:
         return self._request("GET", "release", {"seriesId": series_id, "seasonNumber": season},
                              timeout=self.search_timeout) or []
 
-    def grab(self, guid: str, indexer_id: int):
+    def grab(self, guid: str, indexer_id: int, override: dict | None = None):
         # Same call the Interactive Search grab button makes; Sonarr does not
         # re-check rejections here, it downloads the cached search result.
-        return self._request("POST", "release", body={"guid": guid, "indexerId": indexer_id})
+        # `override` is what its "Override and grab" dialog adds.
+        return self._request("POST", "release",
+                             body={"guid": guid, "indexerId": indexer_id, **(override or {})})
 
     def remove_queue_item(self, queue_id: int) -> None:
         self._request("DELETE", f"queue/{queue_id}",
@@ -303,9 +324,17 @@ class QBittorrent:
             return resp.read().decode("utf-8", "replace")
 
     def login(self) -> None:
-        text = self._raw("POST", "auth/login",
-                         data={"username": self.username, "password": self.password})
-        if "ok" not in text.lower():
+        # Up to 5.1 the reply is "Ok." or "Fails."; since 5.2 it is empty, or HTTP 401.
+        try:
+            text = self._raw("POST", "auth/login",
+                             data={"username": self.username, "password": self.password})
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403:
+                raise ApiError("qBittorrent: вхід тимчасово заблоковано після невдалих спроб") from None
+            if exc.code != 401:
+                raise
+            text = "Fails."
+        if text.strip().lower().startswith("fails"):
             raise ApiError("qBittorrent: не вдалося увійти, перевірте QBIT_USERNAME і QBIT_PASSWORD")
         self.logged_in = True
 
@@ -323,8 +352,8 @@ class QBittorrent:
                 raise
         except urllib.error.HTTPError as exc:
             raise ApiError(f"qBittorrent {path}: HTTP {exc.code}") from None
-        except urllib.error.URLError as exc:
-            raise ApiError(f"qBittorrent недоступний ({self.url}): {exc.reason}") from None
+        except NETWORK_ERRORS as exc:
+            raise Unreachable(f"qBittorrent недоступний ({self.url}): {network_reason(exc)}") from None
 
     def version(self) -> str:
         return self._call("GET", "app/version")
@@ -368,8 +397,8 @@ class Telegram:
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:300].decode("utf-8", "replace")
             raise ApiError(f"Telegram {method}: HTTP {exc.code} {detail}") from None
-        except urllib.error.URLError as exc:
-            raise ApiError(f"Telegram недоступний: {exc.reason}") from None
+        except NETWORK_ERRORS as exc:
+            raise Unreachable(f"Telegram недоступний: {network_reason(exc)}") from None
 
     def send(self, text: str, photo_url: str | None = None,
              button: tuple[str, str] | None = None) -> None:
@@ -469,6 +498,53 @@ def parse_title_episodes(title: str) -> set[int]:
     return found
 
 
+def sonarr_episodes(rel: dict) -> set[int]:
+    """Episode numbers Sonarr parsed from the release name."""
+    for key in ("mappedEpisodeNumbers", "episodeNumbers"):
+        numbers = {n for n in (rel.get(key) or []) if isinstance(n, int)}
+        if numbers:
+            return numbers
+    return {e.get("episodeNumber") for e in (rel.get("mappedEpisodeInfo") or [])
+            if isinstance(e, dict) and isinstance(e.get("episodeNumber"), int)}
+
+
+# One token with nothing glued to its end, so that "S01E05-1080p" or
+# "S01E05 - 10bit" is not taken for a range.
+_STRICT_RANGE_RE = re.compile(r"\bS(?P<s>\d{1,2})E(?P<a>\d{1,4})-(?:S\d{1,2})?E?(?P<b>\d{1,4})(?!\w)", re.I)
+
+
+def understated_episodes(rel: dict, season: int, episode_ids: dict[int, int]) -> set[int] | None:
+    """The full episode range of a release Sonarr took for fewer episodes, else None.
+
+    Prowlarr names Toloka torrents "Show (S1E1-2)", and Sonarr reads a range with
+    one-digit numbers as its first episode only. The range counts only if it covers
+    everything Sonarr saw and every episode in it exists in the season.
+    """
+    seen = sonarr_episodes(rel)
+    if rel.get("fullSeason") or not seen:
+        return None
+    for match in _STRICT_RANGE_RE.finditer(rel.get("title") or ""):
+        claimed = set(range(int(match.group("a")), int(match.group("b")) + 1))
+        if int(match.group("s")) == season and seen < claimed and claimed <= set(episode_ids):
+            return claimed
+    return None
+
+
+_MAX_SIZE_RE = re.compile(r"larger than maximum allowed ([\d.,]+) ([KMGT]?)B", re.I)
+
+
+def size_fits(reason: str, rel: dict, understated: set[int]) -> bool:
+    """Is this a size rejection that holds only because Sonarr counted too few episodes?
+
+    Sonarr's limit grows with the number of episodes, so scale it to the real number.
+    """
+    match = _MAX_SIZE_RE.search(reason)
+    if not match:
+        return False
+    limit = float(match.group(1).replace(",", "")) * 1024 ** " KMGT".index(match.group(2).upper() or " ")
+    return 0 < to_int(rel.get("size")) <= limit * len(understated) / len(sonarr_episodes(rel))
+
+
 def release_episodes(rel: dict) -> tuple[set[int] | None, str | None]:
     """Return (episode numbers, where we learned it) or (None, None) if unknown.
 
@@ -478,14 +554,7 @@ def release_episodes(rel: dict) -> tuple[set[int] | None, str | None]:
     those we read the title instead.
     """
     if not rel.get("fullSeason"):
-        numbers: set[int] = set()
-        for key in ("mappedEpisodeNumbers", "episodeNumbers"):
-            numbers = {n for n in (rel.get(key) or []) if isinstance(n, int)}
-            if numbers:
-                break
-        if not numbers:
-            numbers = {e.get("episodeNumber") for e in (rel.get("mappedEpisodeInfo") or [])
-                       if isinstance(e, dict) and isinstance(e.get("episodeNumber"), int)}
+        numbers = sonarr_episodes(rel)
         if numbers:
             return numbers, "розбір Sonarr"
     numbers = parse_title_episodes(rel.get("title") or "")
@@ -634,7 +703,7 @@ def analyse_season(episodes: list, now: datetime, cfg: Config) -> tuple[bool, li
 
 
 def evaluate_release(ctx: Context, rel: dict, season: int, targets: list[dict],
-                     previous: list[dict], known_hashes: set[str]):
+                     previous: list[dict], known_hashes: set[str], episode_ids: dict[int, int]):
     """Return (candidate, None) or (None, reason it was skipped)."""
     if (rel.get("protocol") or "").lower() != "torrent":
         return None, "не торрент"
@@ -644,8 +713,11 @@ def evaluate_release(ctx: Context, rel: dict, season: int, targets: list[dict],
     if isinstance(rel_season, int) and rel_season != season:
         return None, f"інший сезон ({rel_season})"
     if rel.get("downloadAllowed") is False:
-        return None, "Sonarr не дозволяє його завантажити"
-    blocking = [r for r in rejection_texts(rel) if not is_overridable(r, ctx.cfg)]
+        return None, ("Sonarr не зіставив його із серіалом: "
+                      + ("; ".join(rejection_texts(rel)) or "причину не вказано"))
+    understated = understated_episodes(rel, season, episode_ids)
+    blocking = [r for r in rejection_texts(rel) if not is_overridable(r, ctx.cfg)
+                and not (understated and size_fits(r, rel, understated))]
     if blocking:
         return None, "відхилено: " + "; ".join(blocking)
 
@@ -669,6 +741,9 @@ def evaluate_release(ctx: Context, rel: dict, season: int, targets: list[dict],
         return None, "цей реліз уже брав"
 
     numbers, source = release_episodes(rel)
+    if understated:
+        source = f"назва релізу, Sonarr побачив лише {fmt_nums(numbers)}"
+        numbers = understated
     if numbers is not None:
         covered = [t for t in targets if t["num"] in numbers]
     elif ctx.cfg.guess_by_date and published:
@@ -688,7 +763,7 @@ def evaluate_release(ctx: Context, rel: dict, season: int, targets: list[dict],
             return None, ("інша збірка (може бути інша озвучка), чекаю оновлення поточної роздачі"
                           + (f" ще {hours - int(waited.total_seconds() // 3600)} год" if hours > 0 else ""))
         affinity_note = f"інша збірка, поточна не оновлювалась {hours}+ год"
-    return {"rel": rel, "covered": covered, "source": source,
+    return {"rel": rel, "covered": covered, "source": source, "understated": understated,
             "affinity": affinity, "affinity_note": affinity_note}, None
 
 
@@ -747,7 +822,7 @@ def remove_old_versions(ctx: Context, new_hash: str, label: str) -> bool:
 
 
 def handle_season(ctx: Context, series_id: int, season: int, title: str,
-                  targets: list[dict]) -> None:
+                  targets: list[dict], episode_ids: dict[int, int]) -> None:
     cfg, sonarr = ctx.cfg, ctx.sonarr
     label = f"{title} S{season:02d}"
     log.info("%s: бракує %s, шукаю оновлений реліз…", label, fmt_nums(t["num"] for t in targets))
@@ -775,15 +850,16 @@ def handle_season(ctx: Context, series_id: int, season: int, title: str,
 
     candidates = []
     for index, rel in enumerate(releases):
-        candidate, reason = evaluate_release(ctx, rel, season, targets, previous, known_hashes)
+        candidate, reason = evaluate_release(ctx, rel, season, targets, previous, known_hashes,
+                                             episode_ids)
         if candidate:
             candidate["index"] = index
             candidates.append(candidate)
-            ctx.detail("  + %s — підходить: %s (%s; %s)", rel.get("title"),
+            ctx.detail("  + %s [%s] — підходить: %s (%s; %s)", rel.get("title"), rel.get("indexer"),
                        fmt_nums(t["num"] for t in candidate["covered"]), candidate["source"],
                        candidate["affinity_note"])
         else:
-            ctx.detail("  - %s — %s", rel.get("title"), reason)
+            ctx.detail("  - %s [%s] — %s", rel.get("title"), rel.get("indexer"), reason)
 
     if not candidates:
         log.info("%s: серед %d релізів немає оновлення з потрібними серіями", label, len(releases))
@@ -802,8 +878,14 @@ def handle_season(ctx: Context, series_id: int, season: int, title: str,
         log.info("[DRY RUN] %s: реліз не взято, бо увімкнено DRY_RUN", label)
         return
 
+    override = None
+    if best["understated"]:
+        # Sonarr imports only the episodes listed in the grab, so name all of them.
+        override = {"shouldOverride": True, "seriesId": series_id,
+                    "episodeIds": [episode_ids[n] for n in sorted(best["understated"])],
+                    "quality": rel.get("quality"), "languages": rel.get("languages") or []}
     started = utcnow()
-    sonarr.grab(rel["guid"], rel["indexerId"])
+    sonarr.grab(rel["guid"], rel["indexerId"], override)
     entry = {
         "series_id": series_id,
         "season": season,
@@ -1036,7 +1118,8 @@ def search_pass(ctx: Context) -> None:
 
     work = []
     for (series_id, season), title in groups.items():
-        ongoing, targets = analyse_season(ctx.sonarr.episodes(series_id, season), now, cfg)
+        episodes = ctx.sonarr.episodes(series_id, season)
+        ongoing, targets = analyse_season(episodes, now, cfg)
         label = f"{title} S{season:02d}"
         if not ongoing:
             ctx.detail("%s: сезон не онгоїнг, пропускаю (це звичайна робота Sonarr)", label)
@@ -1046,12 +1129,14 @@ def search_pass(ctx: Context) -> None:
         if any(t["id"] in active for t in targets):
             log.info("%s: потрібні серії вже качаються, чекаю", label)
             continue
-        work.append((series_id, season, title, targets))
+        episode_ids = {e["episodeNumber"]: e["id"] for e in episodes
+                       if isinstance(e.get("episodeNumber"), int)}
+        work.append((series_id, season, title, targets, episode_ids))
 
     work.sort(key=lambda w: ctx.state["last_search"].get(f"{w[0]}:{w[1]}", ""))
-    for series_id, season, title, targets in work[:cfg.max_searches]:
+    for series_id, season, title, targets, episode_ids in work[:cfg.max_searches]:
         try:
-            handle_season(ctx, series_id, season, title, targets)
+            handle_season(ctx, series_id, season, title, targets, episode_ids)
         except ApiError as exc:
             log.error("%s S%02d: %s", title, season, exc)
         ctx.save()
@@ -1063,6 +1148,31 @@ def search_pass(ctx: Context) -> None:
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
+
+def check_connection(name: str, version, wait_seconds: int, poll_seconds: float = 5.0) -> None:
+    """Log whether a service answers, giving it time to start.
+
+    Containers of one compose project start together, and Sonarr and qBittorrent
+    need up to a minute before they accept connections.
+    """
+    deadline = time.monotonic() + wait_seconds
+    announced = False
+    while True:
+        try:
+            log.info("%s %s: з'єднання є", name, version())
+            return
+        except Unreachable as exc:
+            if time.monotonic() >= deadline:
+                log.error("%s", exc)
+                return
+            if not announced:
+                log.info("%s ще не відповідає, чекаю на запуск (до %d с)…", name, wait_seconds)
+                announced = True
+        except ApiError as exc:
+            log.error("%s", exc)
+            return
+        time.sleep(poll_seconds)
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -1091,15 +1201,9 @@ def main(argv: list[str] | None = None) -> int:
     qbit = QBittorrent(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass) if cfg.qbit_url else None
 
     log.info("sonarr-ongoing-updater %s%s", __version__, " [DRY RUN]" if cfg.dry_run else "")
-    try:
-        log.info("Sonarr %s: з'єднання є", sonarr.status().get("version", "?"))
-    except ApiError as exc:
-        log.error("%s", exc)
+    check_connection("Sonarr", lambda: sonarr.status().get("version", "?"), cfg.startup_wait)
     if qbit:
-        try:
-            log.info("qBittorrent %s: з'єднання є", qbit.version())
-        except ApiError as exc:
-            log.error("%s", exc)
+        check_connection("qBittorrent", qbit.version, cfg.startup_wait)
     else:
         log.warning("QBIT_URL не задано: старі версії торрентів не прибиратимуться автоматично")
 
@@ -1119,6 +1223,10 @@ def main(argv: list[str] | None = None) -> int:
         search = last_search is None or time.monotonic() - last_search >= cfg.interval * 60 - 30
         try:
             run_once(ctx, search=search)
+        except Unreachable as exc:
+            # Search again at the next check rather than after the whole interval.
+            log.error("%s", exc)
+            search = False
         except ApiError as exc:
             log.error("%s", exc)
         except Exception:  # keep the service alive whatever happens in one pass

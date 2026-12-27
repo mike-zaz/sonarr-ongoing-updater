@@ -6,6 +6,8 @@ import copy
 import importlib.util
 import json
 import os
+import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -14,6 +16,7 @@ import urllib.parse
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "ongoing_updater.py"
 spec = importlib.util.spec_from_file_location("ongoing_updater", SCRIPT)
@@ -47,6 +50,7 @@ class World:
         self.telegram = []
         self.photo_fails = False
         self.button_fails = False
+        self.qbit_modern = False  # login replies of qBittorrent 5.2+
         self.imports = []  # history records served by /history/since
 
 
@@ -168,7 +172,7 @@ def make_handlers(world):
             self.wfile.write(body)
 
         def _authed(self):
-            return "SID=secret" in (self.headers.get("Cookie") or "")
+            return "=secret" in (self.headers.get("Cookie") or "")
 
         def do_GET(self):
             path, q = self._parse()
@@ -191,7 +195,12 @@ def make_handlers(world):
             form = {k: v[0] for k, v in urllib.parse.parse_qs(
                 self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
             if path == "/api/v2/auth/login":
-                if form.get("username") == "admin" and form.get("password") == "pw":
+                valid = form.get("username") == "admin" and form.get("password") == "pw"
+                if world.qbit_modern:
+                    if valid:
+                        return self._text(204, cookie="QBT_SID_8080=secret; HttpOnly; path=/")
+                    return self._text(401, "Unauthorized")
+                if valid:
                     return self._text(200, "Ok.", cookie="SID=secret; HttpOnly; path=/")
                 return self._text(200, "Fails.")
             if not self._authed():
@@ -491,6 +500,151 @@ class FullSeasonTitles(Base):
         self.assertIn("Нові серії: Test Show", body["text"])
         for n in (1, 2, 3):
             self.assertIn(f"S01E0{n} — Episode {n}", body["text"])
+
+
+class RangeSonarrMisreads(Base):
+    """Prowlarr names Toloka torrents "(S1E1-2)", which Sonarr parses as E01 alone."""
+
+    WEBDL = "Harry Potter (S1) (2026) WEB-DL 1080p Ukr/Eng | sub Ukr/Eng (S1E1-2)"
+
+    def setUp(self):
+        super().setUp()
+        self.world.episodes = make_episodes(files_upto=1, aired_upto=2, total=8)
+        self.world.on_grab = default_on_grab
+
+    def rel(self, title=WEBDL, eps=(1,), **kwargs):
+        return {**release(title, eps=eps, **kwargs), "quality": {"quality": {"id": 3}},
+                "languages": [{"id": 30, "name": "Ukrainian"}]}
+
+    def dry_run_log(self):
+        with self.assertLogs("ongoing-updater", "INFO") as logs:
+            ou.run_once(self.ctx(dry_run=True))
+        return "\n".join(logs.output)
+
+    def test_grab_names_every_episode_of_the_range(self):
+        # Sonarr refuses to import an episode that the grab did not list.
+        self.world.releases = [self.rel()]
+        ctx = self.ctx()
+        ou.run_once(ctx)
+        self.assertEqual(self.world.grabbed, [{
+            "guid": TOPIC_A, "indexerId": 5, "shouldOverride": True, "seriesId": 1,
+            "episodeIds": [101, 102], "quality": {"quality": {"id": 3}},
+            "languages": [{"id": 30, "name": "Ukrainian"}]}])
+        self.assertEqual(ctx.state["grabs"][0]["target_numbers"], [2])
+
+    def test_dry_run_explains(self):
+        self.world.releases = [self.rel()]
+        text = self.dry_run_log()
+        self.assertIn("[Toloka (Prowlarr)] — підходить: E02", text)
+        self.assertIn("Sonarr побачив лише E01", text)
+
+    def test_size_limit_is_scaled_to_the_real_episode_count(self):
+        gib = 1024 ** 3
+        for size, taken in ((14.1, True), (16.3, False)):  # limit for one episode is 7.9 GB
+            with self.subTest(size=size):
+                self.world.grabbed = []
+                self.world.releases = [self.rel(size=int(size * gib), rejections=(
+                    f"{size} GB is larger than maximum allowed 7.9 GB (for 62min)",))]
+                ou.run_once(self.ctx())
+                self.assertEqual(len(self.world.grabbed), int(taken))
+
+    def test_other_rejections_still_count(self):
+        self.world.releases = [self.rel(rejections=("WEBDL-2160p is not wanted in profile",))]
+        self.assertIn("відхилено: WEBDL-2160p is not wanted in profile", self.dry_run_log())
+        ou.run_once(self.ctx())
+        self.assertEqual(self.world.grabbed, [])
+
+    def test_size_limit_stands_when_sonarr_counted_right(self):
+        self.world.releases = [self.rel("Harry Potter S01E01-02 1080p", eps=(1, 2), rejections=(
+            "16.3 GB is larger than maximum allowed 15.8 GB (for 2x 124min)",))]
+        ou.run_once(self.ctx())
+        self.assertEqual(self.world.grabbed, [])
+
+    def test_not_a_range(self):
+        ids = {n: 100 + n for n in range(1, 11)}
+        for title in ("Show S01E01-1080p", "Show S01E01 - 10bit 1080p", "Show S01E01-10bit",
+                      "Show S01E01-264", "Show (S2E1-2)", "Show S01E01 1080p"):
+            with self.subTest(title=title):
+                self.assertIsNone(ou.understated_episodes(self.rel(title), 1, ids))
+        for title, last in (("Show (S1E1-2 of 8)", 2), ("Show S01E01-E04", 4), ("Show S1E1-S1E3", 3)):
+            with self.subTest(title=title):
+                self.assertEqual(ou.understated_episodes(self.rel(title), 1, ids),
+                                 set(range(1, last + 1)))
+
+    def test_unmatched_series_shows_sonarrs_reason(self):
+        self.world.releases = [{**self.rel("Гаррі Поттер / Harry Potter (S1E1-2) (2026) 1080p",
+                                           rejections=("Unknown Series",)), "downloadAllowed": False}]
+        self.assertIn("Sonarr не зіставив його із серіалом: Unknown Series", self.dry_run_log())
+
+
+class QbittorrentLogin(Base):
+    def test_every_version(self):
+        for modern in (False, True):
+            self.world.qbit_modern = modern
+            with self.subTest(modern=modern):
+                self.assertEqual(self.ctx().qbit.version(), "v5.0.4")
+                os.environ["QBIT_PASSWORD"] = "WRONG"
+                with self.assertRaisesRegex(ou.ApiError, "перевірте QBIT_USERNAME"):
+                    self.ctx().qbit.version()
+                os.environ["QBIT_PASSWORD"] = "pw"
+
+
+class DroppedConnections(Base):
+    def serve(self, reset):
+        """A server that takes the request and hangs up, as Sonarr does while starting."""
+        srv = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(srv.close)
+
+        def loop():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    return
+                conn.recv(65536)
+                if reset:  # RST instead of FIN
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0)
+                                    if os.name == "nt" else struct.pack("ii", 1, 0))
+                conn.close()
+
+        threading.Thread(target=loop, daemon=True).start()
+        return f"http://127.0.0.1:{srv.getsockname()[1]}"
+
+    def test_all_clients_report_unreachable(self):
+        for reset in (True, False):
+            url = self.serve(reset)
+            for name, call in (("sonarr", ou.Sonarr(url, "key").status),
+                               ("qbit", ou.QBittorrent(url, "admin", "pw").version),
+                               ("telegram", lambda: ou.Telegram(url, "T", ["1"]).send("hi"))):
+                with self.subTest(client=name, reset=reset), self.assertRaises(ou.Unreachable):
+                    call()
+
+    def test_main_survives(self):
+        os.environ["SONARR_URL"] = self.serve(reset=True)
+        with mock.patch.dict(os.environ, {"STARTUP_WAIT_SECONDS": "0"}), \
+                self.assertLogs("ongoing-updater", "ERROR") as logs:
+            self.assertEqual(ou.main(["--once"]), 0)
+        self.assertNotIn("Traceback", "\n".join(logs.output))
+
+    def test_waits_for_a_starting_service(self):
+        version = mock.Mock(side_effect=[ou.Unreachable("x"), ou.Unreachable("x"), "4.0"])
+        with self.assertLogs("ongoing-updater", "INFO") as logs:
+            ou.check_connection("Sonarr", version, 60, poll_seconds=0)
+        self.assertEqual([r.levelname for r in logs.records], ["INFO", "INFO"])
+        self.assertIn("Sonarr 4.0: з'єднання є", logs.output[-1])
+
+    def test_does_not_wait_on_a_wrong_key(self):
+        version = mock.Mock(side_effect=ou.ApiError("HTTP 401"))
+        with self.assertLogs("ongoing-updater", "ERROR"):
+            ou.check_connection("Sonarr", version, 60, poll_seconds=0)
+        self.assertEqual(version.call_count, 1)
+
+    def test_failed_search_is_repeated_at_the_next_check(self):
+        with mock.patch.object(ou, "run_once", side_effect=[ou.Unreachable("x"), None, None]) as run, \
+                mock.patch.object(ou.time, "sleep", side_effect=[None, None, KeyboardInterrupt]), \
+                self.assertLogs("ongoing-updater", "INFO"), self.assertRaises(KeyboardInterrupt):
+            ou.main([])
+        self.assertEqual([c.kwargs["search"] for c in run.call_args_list], [True, True, False])
 
 
 class Parsing(unittest.TestCase):

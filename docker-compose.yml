@@ -2,10 +2,10 @@
 # so the containers can reach each other by service name.
 services:
   sonarr-ongoing-updater:
-    # Image built by GitHub Actions. Replace your-github-user (lowercase).
-    image: ghcr.io/your-github-user/sonarr-ongoing-updater:latest
+    # Image built by GitHub Actions. For a fork, use your GitHub user (lowercase).
+    image: ghcr.io/mike-zaz/sonarr-ongoing-updater:latest
     # Or build straight from the repository on the server, without a registry:
-    # build: https://github.com/your-github-user/sonarr-ongoing-updater.git#main
+    # build: https://github.com/mike-zaz/sonarr-ongoing-updater.git#main
     container_name: sonarr-ongoing-updater
     restart: unless-stopped
     environment:

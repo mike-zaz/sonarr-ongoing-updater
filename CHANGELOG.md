@@ -4,6 +4,20 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-27
+
+### Added
+
+- `STARTUP_WAIT_SECONDS`: wait for Sonarr and qBittorrent at startup, since containers of one compose project start together.
+- The log names the indexer of every release, and Sonarr's reason when it can't match a release to a series.
+
+### Fixed
+
+- Season torrents named `S1E1-2`, as Prowlarr names Toloka releases, were skipped because Sonarr reads them as episode 1 only. They are now grabbed with all their episodes, and Sonarr's size limit is applied per episode.
+- Login to qBittorrent 5.2 and later was reported as failed even with the right password.
+- A connection dropped while waiting for a reply crashed the service at startup, or ended the whole pass later on.
+- After a search failed because Sonarr was unreachable, the next one waited for the full `INTERVAL_MINUTES`. It now runs at the next check.
+
 ## [1.2.0] - 2026-10-11
 
 First version published on GitHub.
@@ -17,5 +31,6 @@ First version published on GitHub.
 - A Telegram message with poster and "Open in Seerr" button for every new episode of an airing season.
 - Docker image for `amd64` and `arm64`, published to GitHub Container Registry.
 
-[Unreleased]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/mike-zaz/sonarr-ongoing-updater/releases/tag/v1.2.1
 [1.2.0]: https://github.com/mike-zaz/sonarr-ongoing-updater/releases/tag/v1.2.0
