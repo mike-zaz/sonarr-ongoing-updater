@@ -9,7 +9,7 @@ services:
     container_name: sonarr-ongoing-updater
     restart: unless-stopped
     environment:
-      TZ: Europe/Madrid
+      TZ: Etc/UTC                               # your time zone
       SONARR_URL: http://sonarr:8989
       SONARR_API_KEY: "your-sonarr-api-key"     # Sonarr → Settings → General → API Key
       QBIT_URL: http://qbittorrent:8080         # behind gluetun: http://gluetun:8080
@@ -18,7 +18,7 @@ services:
       # Same bot and chat as in Seerr → Settings → Notifications → Telegram
       TELEGRAM_BOT_TOKEN: "123456:ABC..."
       TELEGRAM_CHAT_ID: "-1001234567890"
-      # Optional: topic of the group to post in (last number of the topic's link)
+      # Optional: topic of the group to post in (see Telegram in README.md)
       # TELEGRAM_TOPIC_ID: "42"
       SEERR_URL: https://seerr.example.com      # for the "Open in Seerr" button; optional
       INTERVAL_MINUTES: "120"
