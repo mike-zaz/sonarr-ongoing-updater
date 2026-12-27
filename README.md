@@ -103,7 +103,7 @@ The message is sent right after Sonarr imports the file. If Jellyfin shows the e
 docker compose pull sonarr-ongoing-updater && docker compose up -d sonarr-ongoing-updater
 ```
 
-The first log line shows the running version, and [CHANGELOG.md](CHANGELOG.md) lists what changed. If you manage the project in a NAS interface, a restart or redeploy may reuse the image it already has. Run `docker pull ghcr.io/mike-zaz/sonarr-ongoing-updater:latest` over SSH first.
+The first log line shows the running version, and [CHANGELOG.md](CHANGELOG.md) lists what changed. To stay on one version, use its number instead of `latest`, for example `:1.4.0`. If you manage the project in a NAS interface, a restart or redeploy may reuse the image it already has. Run `docker pull ghcr.io/mike-zaz/sonarr-ongoing-updater:latest` over SSH first.
 
 To update every night, add a line with `crontab -e` on the server, using the folder of your compose file:
 
