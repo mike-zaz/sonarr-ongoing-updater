@@ -2,10 +2,12 @@
 
 Run: python3 -m unittest discover -s tests -v
 """
+import ast
 import copy
 import importlib.util
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -55,6 +57,8 @@ class World:
         self.manual_files = []  # what Manual Import lists for a download
         self.commands = []
         self.on_command = None
+        self.sonarr_language = 1  # id of the UI language
+        self.seerr_locale = "en"  # None: Seerr answers with something else
 
 
 def record_import(world, episode_ids, date=None, upgrade=False):
@@ -116,6 +120,8 @@ def make_handlers(world):
             path, q = self._parse()
             if path == "/api/v3/system/status":
                 return self._send(200, {"version": "4.0.15.2941"})
+            if path == "/api/v3/config/ui":
+                return self._send(200, {"uiLanguage": world.sonarr_language})
             if path == "/api/v3/series/1":
                 return self._send(200, world.series)
             if path == "/api/v3/wanted/missing":
@@ -236,7 +242,13 @@ def make_handlers(world):
             world.telegram.append((method, body))
             self._send(200, {"ok": True})
 
-    return Sonarr, QBit, Telegram
+    class Seerr(Json):
+        def do_GET(self):
+            if self.path == "/api/v1/settings/public" and world.seerr_locale is not None:
+                return self._send(200, {"initialized": True, "locale": world.seerr_locale})
+            self._send(200, ["a login page"])
+
+    return Sonarr, QBit, Telegram, Seerr
 
 
 OLD_TORRENT = {"hash": "aaaa1111", "name": "Test.Show.S01.1080p", "save_path": "/downloads/tv/",
@@ -280,11 +292,12 @@ def default_on_grab(world, body):
 class Base(unittest.TestCase):
     def setUp(self):
         self.world = World()
-        sh, qh, th = make_handlers(self.world)
-        self.servers = [ThreadingHTTPServer(("127.0.0.1", 0), h) for h in (sh, qh, th)]
+        self.servers = [ThreadingHTTPServer(("127.0.0.1", 0), h)
+                        for h in make_handlers(self.world)]
         for srv in self.servers:
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
-        s, q, t = (srv.server_port for srv in self.servers)
+            # The default poll interval makes each shutdown take half a second.
+            threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+        s, q, t, self.seerr_port = (srv.server_port for srv in self.servers)
         self.tmp = tempfile.mkdtemp()
         os.environ.update({
             "SONARR_URL": f"http://127.0.0.1:{s}", "SONARR_API_KEY": "key",
@@ -292,7 +305,9 @@ class Base(unittest.TestCase):
             "TELEGRAM_API_URL": f"http://127.0.0.1:{t}", "TELEGRAM_BOT_TOKEN": "TOKEN",
             "TELEGRAM_CHAT_ID": "111", "SEERR_URL": "https://seerr.example",
             "STATE_FILE": os.path.join(self.tmp, "state.json"), "GRAB_WAIT_SECONDS": "3",
+            "LANGUAGE": "en",
         })
+        ou.set_language("en")
         for name in ("DRY_RUN", "OTHER_RELEASE_AFTER_HOURS", "NOTIFY_ALL_SEASONS",
                      "TELEGRAM_TOPIC_ID"):
             os.environ.pop(name, None)
@@ -373,7 +388,7 @@ class UpdatedTorrentFlow(Base):
         self.assertEqual(method, "sendPhoto")
         self.assertEqual(body["chat_id"], "111")
         self.assertEqual(body["photo"], POSTER)
-        self.assertIn("Нова серія: Test Show", body["caption"])
+        self.assertIn("New episode: Test Show", body["caption"])
         self.assertIn("S01E06 — Episode 6", body["caption"])
         self.assertEqual(body["reply_markup"]["inline_keyboard"][0][0]["url"],
                          "https://seerr.example/tv/12345")
@@ -391,8 +406,8 @@ class UpdatedTorrentFlow(Base):
         self.assertEqual(w.deleted_torrents, [])
         self.assertFalse(os.path.exists(ctx.cfg.state_file))
         text = "\n".join(logs.output)
-        self.assertIn("беру «Test Show S01E01-06 of 10 1080p»", text)
-        self.assertIn("та сама роздача", text)
+        self.assertIn("grabbing \"Test Show S01E01-06 of 10 1080p\"", text)
+        self.assertIn("same tracker topic", text)
         self.assertIn("Not enough seeders", text)
         self.assertIn("Release in queue", text)
 
@@ -509,7 +524,7 @@ class FullSeasonTitles(Base):
         self.assertEqual(len(w.telegram), 1)
         method, body = w.telegram[0]
         self.assertEqual(method, "sendMessage")
-        self.assertIn("Нові серії: Test Show", body["text"])
+        self.assertIn("New episodes: Test Show", body["text"])
         for n in (1, 2, 3):
             self.assertIn(f"S01E0{n} — Episode {n}", body["text"])
 
@@ -547,8 +562,8 @@ class RangeSonarrMisreads(Base):
     def test_dry_run_explains(self):
         self.world.releases = [self.rel()]
         text = self.dry_run_log()
-        self.assertIn("[Toloka (Prowlarr)] — підходить: E02", text)
-        self.assertIn("Sonarr побачив лише E01", text)
+        self.assertIn("[Toloka (Prowlarr)] — fits: E02", text)
+        self.assertIn("Sonarr saw only E01", text)
 
     def test_size_limit_is_scaled_to_the_real_episode_count(self):
         gib = 1024 ** 3
@@ -562,7 +577,7 @@ class RangeSonarrMisreads(Base):
 
     def test_other_rejections_still_count(self):
         self.world.releases = [self.rel(rejections=("WEBDL-2160p is not wanted in profile",))]
-        self.assertIn("відхилено: WEBDL-2160p is not wanted in profile", self.dry_run_log())
+        self.assertIn("rejected: WEBDL-2160p is not wanted in profile", self.dry_run_log())
         ou.run_once(self.ctx())
         self.assertEqual(self.world.grabbed, [])
 
@@ -586,7 +601,7 @@ class RangeSonarrMisreads(Base):
     def test_unmatched_series_shows_sonarrs_reason(self):
         self.world.releases = [{**self.rel("Гаррі Поттер / Harry Potter (S1E1-2) (2026) 1080p",
                                            rejections=("Unknown Series",)), "downloadAllowed": False}]
-        self.assertIn("Sonarr не зіставив його із серіалом: Unknown Series", self.dry_run_log())
+        self.assertIn("Sonarr did not match it to the series: Unknown Series", self.dry_run_log())
 
 
 class BlockedBySonarr(Base):
@@ -664,11 +679,11 @@ class BlockedBySonarr(Base):
             ou.run_once(ctx)
             ou.run_once(ctx, search=False)
         text = "\n".join(logs.output)
-        self.assertEqual(text.count("імпортував би E02"), 1)  # not at every check
+        self.assertEqual(text.count("would import E02"), 1)  # not at every check
         self.block([self.IMPORTED], [self.IMPORTED])
         with self.assertLogs("ongoing-updater", "INFO") as logs:
             ou.run_once(ctx, search=False)
-        self.assertIn("прибрав би", "\n".join(logs.output))
+        self.assertIn("would remove", "\n".join(logs.output))
         self.assertEqual((self.world.commands, self.world.deleted_queue), ([], []))
 
     def test_import_is_not_repeated_at_every_check(self):
@@ -723,7 +738,7 @@ class QbittorrentLogin(Base):
             with self.subTest(modern=modern):
                 self.assertEqual(self.ctx().qbit.version(), "v5.0.4")
                 os.environ["QBIT_PASSWORD"] = "WRONG"
-                with self.assertRaisesRegex(ou.ApiError, "перевірте QBIT_USERNAME"):
+                with self.assertRaisesRegex(ou.ApiError, "check QBIT_USERNAME"):
                     self.ctx().qbit.version()
                 os.environ["QBIT_PASSWORD"] = "pw"
 
@@ -770,7 +785,7 @@ class DroppedConnections(Base):
         with self.assertLogs("ongoing-updater", "INFO") as logs:
             ou.check_connection("Sonarr", version, 60, poll_seconds=0)
         self.assertEqual([r.levelname for r in logs.records], ["INFO", "INFO"])
-        self.assertIn("Sonarr 4.0: з'єднання є", logs.output[-1])
+        self.assertIn("Sonarr 4.0: connected", logs.output[-1])
 
     def test_does_not_wait_on_a_wrong_key(self):
         version = mock.Mock(side_effect=ou.ApiError("HTTP 401"))
@@ -946,6 +961,104 @@ class TelegramTopics(Base):
         self.ctx().telegram.send("hi", "https://img/x.jpg", ("Відкрити", "http://localhost/tv/1"))
         [(method, body)] = self.world.telegram
         self.assertEqual((method, body["message_thread_id"]), ("sendMessage", 42))
+
+
+class Languages(Base):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(ou.set_language, "en")
+        os.environ["LANGUAGE"] = ""
+        os.environ["SEERR_URL"] = f"http://127.0.0.1:{self.seerr_port}"
+
+    def detected(self, seerr, sonarr, state=None):
+        self.world.seerr_locale, self.world.sonarr_language = seerr, sonarr
+        cfg, state = ou.Config(), {} if state is None else state
+        with self.assertLogs("ongoing-updater", "INFO") as logs:
+            ou.update_language(cfg, ou.Sonarr(cfg.sonarr_url, cfg.sonarr_key), state, announce=True)
+        return ou.tr("Open in Seerr"), logs.output[-1]
+
+    def test_follows_seerr_then_sonarr_then_english(self):
+        en, es, uk = "Open in Seerr", "Abrir en Seerr", "Відкрити в Seerr"
+        cases = [("uk", 1, uk, "Seerr"), ("es_MX", 30, es, "Seerr"), ("en", 30, uk, "Sonarr"),
+                 ("en", 3, es, "Sonarr"), ("en", 34, es, "Sonarr"), ("de", 3, es, "Sonarr"),
+                 ("en", 1, en, "LANGUAGE"), ("de", 4, en, "LANGUAGE"), (None, 1, en, "LANGUAGE")]
+        for seerr, sonarr, text, source in cases:
+            with self.subTest(seerr=seerr, sonarr=sonarr):
+                got, line = self.detected(seerr, sonarr)
+                self.assertEqual(got, text)
+                self.assertIn(source, line)
+
+    def test_app_that_is_down_does_not_change_the_language(self):
+        state = {}
+        self.detected("uk", 1, state)
+        self.assertEqual(ou.load_state(os.environ["STATE_FILE"])["language"], "uk")
+        self.assertEqual(self.detected(None, 3, state)[0], "Відкрити в Seerr")
+        self.assertEqual(self.detected("en", 1, state)[0], "Open in Seerr")  # changed in Seerr
+
+    def test_no_seerr(self):
+        os.environ["SEERR_URL"] = ""
+        self.assertEqual(self.detected("uk", 3)[0], "Abrir en Seerr")
+
+    def test_setting_wins(self):
+        self.world.seerr_locale = "uk"
+        os.environ["LANGUAGE"] = "es"
+        with self.assertLogs("ongoing-updater", "INFO") as logs:
+            self.assertEqual(ou.main(["--once"]), 0)
+        text = "\n".join(logs.output)
+        self.assertIn("No faltan episodios", text)
+        self.assertNotRegex(text, "[\u0400-\u04ff]")
+
+    def test_whole_run_in_the_language_of_seerr(self):
+        self.world.seerr_locale = "uk"
+        with self.assertLogs("ongoing-updater", "INFO") as logs:
+            self.assertEqual(ou.main(["--once"]), 0)
+        self.assertIn("Мова: українська (як у Seerr)", "\n".join(logs.output))
+        self.assertIn("Пропущених серій немає", "\n".join(logs.output))
+
+    def test_unsupported_setting_is_reported(self):
+        os.environ["LANGUAGE"] = "de"
+        with self.assertLogs("ongoing-updater", "WARNING") as logs:
+            ou.main(["--once"])
+        self.assertIn('LANGUAGE: "de" is not supported (en, es, uk)', logs.output[0])
+
+    def test_language_codes(self):
+        cases = {"uk": "uk", "UA": "uk", "es-ES": "es", "es_MX": "es", "en_US:en": "en",
+                 " EN ": "en", "de": "", "auto": "", "": ""}
+        for value, code in cases.items():
+            with self.subTest(value):
+                self.assertEqual(ou.language_code(value), code)
+
+    def test_telegram_message(self):
+        for code, title, button in (("en", "New episode: Show", "Open in Seerr"),
+                                    ("es", "Nuevo episodio: Show", "Abrir en Seerr"),
+                                    ("uk", "Нова серія: Show", "Відкрити в Seerr")):
+            ou.set_language(code)
+            text, _, link = ou.build_episode_message({"title": "Show", "tmdbId": 1}, 1,
+                                                     [{"episodeNumber": 2}], "https://seerr")
+            self.assertIn(title, text)
+            self.assertEqual(link[0], button)
+
+    def test_every_message_has_every_translation(self):
+        used, bare = set(), []
+        for node in ast.walk(ast.parse(SCRIPT.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            first = node.args[0]
+            if name == "tr":
+                self.assertIsInstance(first, ast.Constant, f"line {node.lineno}: not a plain text")
+                used.add(first.value)
+            elif name in ("info", "warning", "error", "exception", "debug", "detail"):
+                text = first.value if isinstance(first, ast.Constant) else "text"
+                if not isinstance(first, ast.Call) and re.search(
+                        r"[^\W\d_]", re.sub(r"S%02d|%[sdr]|sonarr-ongoing-updater", "", text)):
+                    bare.append(f"line {node.lineno}: {text}")
+        self.assertEqual(bare, [], "log messages without tr()")
+        self.assertEqual(used, set(ou.TRANSLATIONS))
+        for english, translations in ou.TRANSLATIONS.items():
+            self.assertEqual({"en", *translations}, set(ou.LANGUAGES), english)
+            for text in translations.values():
+                self.assertEqual(re.findall("%.", text), re.findall("%.", english), text)
 
 
 class Cli(Base):

@@ -3,13 +3,15 @@
 [![Tests and Docker image](https://github.com/mike-zaz/sonarr-ongoing-updater/actions/workflows/docker.yml/badge.svg)](https://github.com/mike-zaz/sonarr-ongoing-updater/actions/workflows/docker.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Gets new episodes of airing shows when your tracker keeps the whole season in **one torrent and updates it with every episode** (`S01E01-05` becomes `S01E01-06`). Works with Sonarr and qBittorrent, and announces each new episode in Telegram.
+Gets new episodes of airing shows when your tracker keeps the whole season in **one torrent and updates it with every episode** (`S01E01-05` becomes `S01E01-06`). Works with Sonarr and qBittorrent, and announces each new episode in Telegram. The log and messages can be in English, Spanish or Ukrainian.
 
 Sonarr cannot do this on its own. It rejects the updated release with "Existing file on disk is of equal or higher preference", because the earlier episodes are already on disk, and it never imports a download a second time. Seerr only announces a season once all of it is available.
 
-> **Українською:** сервіс докачує нові серії онгоїнгів, коли трекер (наприклад, Toloka) тримає весь сезон в одному торренті й оновлює його з кожною новою серією. Sonarr такі оновлення відхиляє. Про кожну нову серію приходить повідомлення в Telegram. Логи й повідомлення українською.
+> **Українською:** сервіс докачує нові серії онгоїнгів, коли трекер (наприклад, Toloka) тримає весь сезон в одному торренті й оновлює його з кожною новою серією. Sonarr такі оновлення відхиляє. Про кожну нову серію приходить повідомлення в Telegram. Логи й повідомлення можуть бути українською.
+>
+> **En español:** descarga los episodios nuevos de series en emisión cuando el tracker mantiene toda la temporada en un solo torrent y lo actualiza con cada episodio. Sonarr rechaza esas actualizaciones. Cada episodio nuevo se anuncia en Telegram. El registro y los mensajes pueden estar en español.
 
-**Contents:** [Quick start](#quick-start) · [Telegram](#telegram) · [Updates](#updates) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [How it works](#how-it-works) · [Limitations](#limitations) · [Security](#security) · [Build your own image](#build-your-own-image)
+**Contents:** [Quick start](#quick-start) · [Telegram](#telegram) · [Language](#language) · [Updates](#updates) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [How it works](#how-it-works) · [Limitations](#limitations) · [Security](#security) · [Build your own image](#build-your-own-image)
 
 ## Quick start
 
@@ -60,14 +62,14 @@ With `DRY_RUN: "true"` it changes nothing. The log lists every release it found 
 
 ### 4. Turn it on
 
-When the log looks right, set `DRY_RUN: "false"` and run `docker compose up -d sonarr-ongoing-updater` again. A normal log looks like this (log lines are in Ukrainian):
+When the log looks right, set `DRY_RUN: "false"` and run `docker compose up -d sonarr-ongoing-updater` again. A normal log looks like this:
 
 ```
-Test Show S01: бракує E06, шукаю оновлений реліз…
-Test Show S01: беру «Test Show S01E01-06 of 10 1080p» [Toloka (Prowlarr)] — містить E06 (за: розбір Sonarr; та сама роздача)
-Test Show S01: стару версію торрента «Test.Show.S01.1080p» прибрано з qBittorrent, файли лишились
-Test Show S01: надіслано сповіщення в Telegram про E06
-Test Show S01: нові серії імпортовано (E06), запис «Import blocked» прибрано з черги, торрент далі роздається
+Test Show S01: missing E06, looking for an updated release…
+Test Show S01: grabbing "Test Show S01E01-06 of 10 1080p" [Toloka (Prowlarr)] — has E06 (from: read by Sonarr; same tracker topic)
+Test Show S01: old torrent version "Test.Show.S01.1080p" removed from qBittorrent, files kept
+Test Show S01: sent a Telegram notification about E06
+Test Show S01: new episodes imported (E06), "Import blocked" entry removed from the queue, the torrent keeps seeding
 ```
 
 ## Telegram
@@ -97,6 +99,14 @@ To get a message for every episode of every season, set `NOTIFY_ALL_SEASONS=true
 
 The message is sent right after Sonarr imports the file. If Jellyfin shows the episode later than that, enable Settings → Connect → **Emby / Jellyfin** in Sonarr to refresh the library on import, or Real-time monitoring in the Jellyfin library settings.
 
+## Language
+
+The log and the Telegram messages come in English (`en`), Spanish (`es`) and Ukrainian (`uk`). To choose one, set `LANGUAGE`, for example `LANGUAGE: "es"`.
+
+Without it, the service uses the display language of Seerr (Settings → General), if `SEERR_URL` is set and the container can reach it. If that is English or not one of these languages, it uses the UI language of Sonarr, and otherwise English. It checks again before every search, so a change there needs no restart.
+
+To add a language, see [CONTRIBUTING.md](CONTRIBUTING.md#translations).
+
 ## Updates
 
 ```bash
@@ -119,7 +129,8 @@ To update every night, add a line with `crontab -e` on the server, using the fol
 | `QBIT_URL`, `QBIT_USERNAME`, `QBIT_PASSWORD` | empty | qBittorrent WebUI, used to remove old torrent versions |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | empty | Bot and chat for notifications, the same as in Seerr. Several chats separated by commas |
 | `TELEGRAM_TOPIC_ID` | empty | Topic to post in, if the group has topics. Empty = General. See [Telegram](#telegram) for finding the ID. For several chats, list the topics in the same order, separated by commas |
-| `SEERR_URL` | empty | External Seerr address for the "Open in Seerr" button |
+| `SEERR_URL` | empty | Seerr address for the "Open in Seerr" button, so use the one that opens on your phone. Also used to read Seerr's language (see [Language](#language)) |
+| `LANGUAGE` | automatic | Language of the log and messages: `en`, `es` or `uk` |
 | `NOTIFY_ALL_SEASONS` | false | Also announce episodes of seasons that have finished airing |
 | `OTHER_RELEASE_AFTER_HOURS` | 0 | 0 = never take a different release. N = take it once an episode is N hours late |
 | `INTERVAL_MINUTES` | 120 | How often to search the trackers for updated releases |
@@ -141,10 +152,10 @@ To update every night, add a line with `crontab -e` on the server, using the fol
 
 | In the log | What to do |
 |---|---|
-| `Sonarr недоступний` or `qBittorrent недоступний` | The service can't reach that address. Check `SONARR_URL` or `QBIT_URL`, and that the containers share a network. Right after a server restart this is normal: it waits up to `STARTUP_WAIT_SECONDS` |
+| `Sonarr is not reachable` or `qBittorrent is not reachable` | The service can't reach that address. Check `SONARR_URL` or `QBIT_URL`, and that the containers share a network. Right after a server restart this is normal: it waits up to `STARTUP_WAIT_SECONDS` |
 | `Sonarr GET /…: HTTP 401` | Wrong `SONARR_API_KEY` |
-| `qBittorrent: не вдалося увійти` | Wrong `QBIT_USERNAME` or `QBIT_PASSWORD` |
-| `qBittorrent: вхід тимчасово заблоковано` | Too many failed logins. Correct the password, then wait or restart qBittorrent |
+| `qBittorrent: login failed` | Wrong `QBIT_USERNAME` or `QBIT_PASSWORD` |
+| `qBittorrent: logins are blocked for a while` | Too many failed logins. Correct the password, then wait or restart qBittorrent |
 | `group chat was upgraded to a supergroup chat` | Telegram gave the group a new chat ID, for example after topics were turned on. Take the new one from a message link (see [Telegram](#telegram)) and change it in Seerr too |
 | `message thread not found` | Wrong `TELEGRAM_TOPIC_ID` |
 | `chat not found` | Wrong `TELEGRAM_CHAT_ID`, or the bot is not in the group |
@@ -205,7 +216,7 @@ The first download of a new season has nothing to stick to, so Sonarr's own qual
 
 ## Security
 
-- It opens no ports and needs neither the Docker socket nor your media folders. It only makes requests to Sonarr, qBittorrent and Telegram.
+- It opens no ports and needs neither the Docker socket nor your media folders. It only makes requests to Sonarr, qBittorrent, Telegram and, for its language, Seerr.
 - The API key, password and bot token come from environment variables. They are not written to the log or to `/data`. `state.json` in `/data` does hold links to tracker pages, so don't share it if your tracker is private.
 - It uses the Python standard library only, with no third-party packages.
 - Keep your compose file private: it holds the credentials. [SECURITY.md](SECURITY.md) explains what to do if one leaks and how to report a vulnerability.

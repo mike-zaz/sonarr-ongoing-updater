@@ -38,9 +38,17 @@ SONARR_URL=http://localhost:8989 SONARR_API_KEY=... STATE_FILE=./data/state.json
 - **Standard library only.** The image is plain `python:3.12-alpine` with one file copied in. Please don't add third-party dependencies.
 - **One file.** `ongoing_updater.py` is the whole service, and the Dockerfile copies only that file.
 - **Test every behaviour change** in `tests/test_updater.py`. The mock servers read their responses from the `World` class, so a new scenario usually means adding releases or episodes there.
-- **Log lines, CLI help and Telegram messages are in Ukrainian.** Keep new ones in Ukrainian. Code, comments and docs are in English.
+- **Every message is translated.** Write log lines, CLI help and Telegram messages in English inside `tr("…")` and add the other languages to `TRANSLATIONS`. A test fails if one is missing. Code, comments and docs are in English.
 - **Document new settings** in the Settings table in `README.md`, and in `docker-compose.yml` if a typical install needs them.
 - **Note user-visible changes** under Unreleased in `CHANGELOG.md`.
+
+## Translations
+
+To add a language, all in `ongoing_updater.py`:
+
+1. Add its code and name to `LANGUAGES`.
+2. Add a line with that code to every message in `TRANSLATIONS`. Keep `%s` and `%d` in the same order as in the English text.
+3. Add its Sonarr language id to `Sonarr.ui_language`, from Sonarr's [`Language.cs`](https://github.com/Sonarr/Sonarr/blob/develop/src/NzbDrone.Core/Languages/Language.cs).
 
 ## Pull requests
 

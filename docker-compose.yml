@@ -21,6 +21,8 @@ services:
       # Optional: topic of the group to post in (see Telegram in README.md)
       # TELEGRAM_TOPIC_ID: "42"
       SEERR_URL: https://seerr.example.com      # for the "Open in Seerr" button; optional
+      # Language of the log and messages: en, es or uk. Without it, the same as in Seerr or Sonarr.
+      # LANGUAGE: "en"
       INTERVAL_MINUTES: "120"
       # 0 = never switch to a different release (different dub) mid-season
       OTHER_RELEASE_AFTER_HOURS: "0"

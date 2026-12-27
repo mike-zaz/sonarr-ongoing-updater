@@ -46,7 +46,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 log = logging.getLogger("ongoing-updater")
 UTC = timezone.utc
@@ -111,6 +111,27 @@ def same_size(a: int, b: int) -> bool:
 # Configuration
 # --------------------------------------------------------------------------- #
 
+LANGUAGES = {"en": "English", "es": "español", "uk": "українська"}
+_language = "en"
+
+
+def tr(text: str) -> str:
+    """The message in the chosen language. Messages are looked up by their English text."""
+    return TRANSLATIONS.get(text, {}).get(_language, text)
+
+
+def set_language(code: str | None) -> None:
+    global _language
+    _language = code if code in LANGUAGES else "en"
+
+
+def language_code(value: str) -> str:
+    """"es_MX" -> "es"; empty if the language is not supported."""
+    code = re.split(r"[^a-z]", value.strip().lower())[0]
+    code = {"ua": "uk"}.get(code, code)
+    return code if code in LANGUAGES else ""
+
+
 def _env(name: str, default: str | None = None) -> str | None:
     value = os.environ.get(name)
     if value is None or value.strip() == "":
@@ -132,7 +153,7 @@ def _env_int(name: str, default: int) -> int:
     try:
         return int(value)
     except ValueError:
-        raise SystemExit(f"{name} має бути числом, а зараз: {value!r}")
+        raise SystemExit(tr("%s must be a number, not %r") % (name, value))
 
 
 # Rejections that only mean "you already have (part of) this on disk" or
@@ -164,7 +185,7 @@ def parse_topic_ids(value: str) -> list[int | None]:
     for part in value.split(","):
         part = part.strip()
         if part and not part.isdecimal():
-            log.warning("TELEGRAM_TOPIC_ID: «%s» не є номером теми, надсилатиму в General", part)
+            log.warning(tr('TELEGRAM_TOPIC_ID: "%s" is not a topic number, posting in General'), part)
         topics.append(int(part) if part.isdecimal() and int(part) > 1 else None)
     return topics
 
@@ -199,6 +220,7 @@ class Config:
         self.telegram_topic_ids = parse_topic_ids(_env("TELEGRAM_TOPIC_ID") or "")
         self.telegram_api = (_env("TELEGRAM_API_URL") or "https://api.telegram.org").rstrip("/")
         self.seerr_url = (_env("SEERR_URL") or "").rstrip("/")
+        self.language = language_code(_env("LANGUAGE") or "")
         self.log_level = (_env("LOG_LEVEL", "INFO") or "INFO").upper()
         extra = _env("EXTRA_OVERRIDABLE_REJECTIONS", "") or ""
         self.overridable = DEFAULT_OVERRIDABLE + tuple(
@@ -252,13 +274,20 @@ class Sonarr:
             kind = Unreachable if exc.code in (502, 503, 504) else ApiError
             raise kind(f"Sonarr {method} /{path}: HTTP {exc.code} {detail}") from None
         except NETWORK_ERRORS as exc:
-            raise Unreachable(f"Sonarr недоступний ({self.url}): {network_reason(exc)}") from None
+            raise Unreachable(tr("Sonarr is not reachable (%s): %s")
+                              % (self.url, network_reason(exc))) from None
         if not raw.strip():
             return None
         try:
             return json.loads(raw)
         except ValueError:
-            raise ApiError(f"Sonarr {method} /{path}: відповідь не JSON, перевірте SONARR_URL") from None
+            raise ApiError(tr("Sonarr %s /%s: the reply is not JSON, check SONARR_URL")
+                           % (method, path)) from None
+
+    def ui_language(self) -> str:
+        settings = self._request("GET", "config/ui", timeout=10) or {}
+        # Ids from Sonarr's Language.cs: Spanish, Ukrainian, Spanish (Latino).
+        return {3: "es", 30: "uk", 34: "es"}.get(to_int(settings.get("uiLanguage")), "en")
 
     def _paged(self, path: str, params: dict, page_size: int = 250) -> list:
         records: list = []
@@ -358,12 +387,13 @@ class QBittorrent:
                              data={"username": self.username, "password": self.password})
         except urllib.error.HTTPError as exc:
             if exc.code == 403:
-                raise ApiError("qBittorrent: вхід тимчасово заблоковано після невдалих спроб") from None
+                raise ApiError(tr("qBittorrent: logins are blocked for a while after failed "
+                                  "attempts")) from None
             if exc.code != 401:
                 raise
             text = "Fails."
         if text.strip().lower().startswith("fails"):
-            raise ApiError("qBittorrent: не вдалося увійти, перевірте QBIT_USERNAME і QBIT_PASSWORD")
+            raise ApiError(tr("qBittorrent: login failed, check QBIT_USERNAME and QBIT_PASSWORD"))
         self.logged_in = True
 
     def _call(self, method: str, path: str, params: dict | None = None,
@@ -381,7 +411,8 @@ class QBittorrent:
         except urllib.error.HTTPError as exc:
             raise ApiError(f"qBittorrent {path}: HTTP {exc.code}") from None
         except NETWORK_ERRORS as exc:
-            raise Unreachable(f"qBittorrent недоступний ({self.url}): {network_reason(exc)}") from None
+            raise Unreachable(tr("qBittorrent is not reachable (%s): %s")
+                              % (self.url, network_reason(exc))) from None
 
     def version(self) -> str:
         return self._call("GET", "app/version")
@@ -428,7 +459,7 @@ class Telegram:
             detail = exc.read()[:300].decode("utf-8", "replace")
             raise ApiError(f"Telegram {method}: HTTP {exc.code} {detail}") from None
         except NETWORK_ERRORS as exc:
-            raise Unreachable(f"Telegram недоступний: {network_reason(exc)}") from None
+            raise Unreachable(tr("Telegram is not reachable: %s") % network_reason(exc)) from None
 
     def send(self, text: str, photo_url: str | None = None,
              button: tuple[str, str] | None = None) -> None:
@@ -454,15 +485,15 @@ class Telegram:
                     break
                 except ApiError as exc:
                     error = exc
-                    log.debug("Telegram %s не вдалося (%s), пробую простіше", method, exc)
+                    log.debug(tr("Telegram %s failed (%s), trying a simpler message"), method, exc)
             else:
                 raise error
 
 
 def build_episode_message(series: dict, season: int, episodes: list[dict],
                           seerr_url: str) -> tuple[str, str | None, tuple[str, str] | None]:
-    title = series.get("title") or "Серіал"
-    word = "Нова серія" if len(episodes) == 1 else "Нові серії"
+    title = series.get("title") or tr("Series")
+    word = tr("New episode") if len(episodes) == 1 else tr("New episodes")
     lines = [f"📺 <b>{word}: {_html(title)}</b>", ""]
     for ep in sorted(episodes, key=lambda e: e.get("episodeNumber") or 0):
         line = f"S{season:02d}E{ep.get('episodeNumber', 0):02d}"
@@ -470,7 +501,7 @@ def build_episode_message(series: dict, season: int, episodes: list[dict],
         if ep_title and ep_title.upper() != "TBA":
             line += f" — {_html(ep_title)}"
         lines.append(line)
-    lines += ["", "Завантажено, з'явиться в Jellyfin після сканування бібліотеки."]
+    lines += ["", tr("Downloaded. It will appear in Jellyfin after the library scan.")]
     poster = None
     for image in series.get("images") or []:
         if image.get("coverType") == "poster" and str(image.get("remoteUrl", "")).startswith("http"):
@@ -478,7 +509,7 @@ def build_episode_message(series: dict, season: int, episodes: list[dict],
             break
     button = None
     if seerr_url and series.get("tmdbId"):
-        button = ("Відкрити в Seerr", f"{seerr_url}/tv/{series['tmdbId']}")
+        button = (tr("Open in Seerr"), f"{seerr_url}/tv/{series['tmdbId']}")
     return "\n".join(lines), poster, button
 
 
@@ -592,10 +623,10 @@ def release_episodes(rel: dict) -> tuple[set[int] | None, str | None]:
     if not rel.get("fullSeason"):
         numbers = sonarr_episodes(rel)
         if numbers:
-            return numbers, "розбір Sonarr"
+            return numbers, tr("read by Sonarr")
     numbers = parse_title_episodes(rel.get("title") or "")
     if numbers:
-        return numbers, "назва релізу"
+        return numbers, tr("release title")
     return None, None
 
 
@@ -640,16 +671,16 @@ def release_affinity(rel: dict, previous: list[dict]) -> tuple[int, str]:
     `previous` is sorted newest first.
     """
     if not previous:
-        return 0, "перша роздача сезону"
+        return 0, tr("first download of the season")
     keys = release_topic_keys(rel)
     if previous[0]["keys"] & keys:
-        return 3, "та сама роздача"
+        return 3, tr("same tracker topic")
     if any(p["keys"] & keys for p in previous):
-        return 2, "раніше скачана роздача"
+        return 2, tr("tracker topic used before")
     group = (rel.get("releaseGroup") or "").strip().lower()
     if group and any(group == p["group"] for p in previous):
-        return 1, f"та сама група ({rel.get('releaseGroup')})"
-    return 0, "інша збірка"
+        return 1, tr("same release group (%s)") % rel.get("releaseGroup")
+    return 0, tr("different release")
 
 
 # --------------------------------------------------------------------------- #
@@ -663,7 +694,7 @@ def load_state(path: str) -> dict:
     except FileNotFoundError:
         state = {}
     except (OSError, ValueError) as exc:
-        log.warning("Не вдалося прочитати %s (%s), починаю з чистого стану", path, exc)
+        log.warning(tr("Could not read %s (%s), starting with an empty state"), path, exc)
         state = {}
     state.setdefault("grabs", [])
     state.setdefault("last_search", {})
@@ -744,24 +775,24 @@ def evaluate_release(ctx: Context, rel: dict, season: int, targets: list[dict],
                      previous: list[dict], known_hashes: set[str], episode_ids: dict[int, int]):
     """Return (candidate, None) or (None, reason it was skipped)."""
     if (rel.get("protocol") or "").lower() != "torrent":
-        return None, "не торрент"
+        return None, tr("not a torrent")
     rel_season = rel.get("mappedSeasonNumber")
     if rel_season is None:
         rel_season = rel.get("seasonNumber")
     if isinstance(rel_season, int) and rel_season != season:
-        return None, f"інший сезон ({rel_season})"
+        return None, tr("different season (%d)") % rel_season
     if rel.get("downloadAllowed") is False:
-        return None, ("Sonarr не зіставив його із серіалом: "
-                      + ("; ".join(rejection_texts(rel)) or "причину не вказано"))
+        return None, (tr("Sonarr did not match it to the series: %s")
+                      % ("; ".join(rejection_texts(rel)) or tr("no reason given")))
     understated = understated_episodes(rel, season, episode_ids)
     blocking = [r for r in rejection_texts(rel) if not is_overridable(r, ctx.cfg)
                 and not (understated and size_fits(r, rel, understated))]
     if blocking:
-        return None, "відхилено: " + "; ".join(blocking)
+        return None, tr("rejected: %s") % "; ".join(blocking)
 
     info_hash = (rel.get("infoHash") or "").lower()
     if info_hash and info_hash in known_hashes:
-        return None, "саме цей торрент уже брали"
+        return None, tr("this exact torrent was already grabbed")
     size = to_int(rel.get("size"))
     published = parse_dt(rel.get("publishDate"))
     keys = release_topic_keys(rel)
@@ -774,33 +805,35 @@ def evaluate_release(ctx: Context, rel: dict, season: int, targets: list[dict],
         else:
             unchanged = True
         if unchanged:
-            return None, "ця версія роздачі вже була взята (оновлення ще немає)"
+            return None, tr("this version was already grabbed (no update yet)")
     if fingerprint(rel) in {g.get("fingerprint") for g in ctx.state["grabs"]}:
-        return None, "цей реліз уже брав"
+        return None, tr("this release was already grabbed")
 
     numbers, source = release_episodes(rel)
     if understated:
-        source = f"назва релізу, Sonarr побачив лише {fmt_nums(numbers)}"
+        source = tr("release title, Sonarr saw only %s") % fmt_nums(numbers)
         numbers = understated
     if numbers is not None:
         covered = [t for t in targets if t["num"] in numbers]
     elif ctx.cfg.guess_by_date and published:
         # Unknown contents: assume a release published after an episode aired includes it.
         covered = [t for t in targets if t["air"] <= published]
-        source = "дата публікації"
+        source = tr("publish date")
     else:
-        return None, "не вдалося визначити, які серії всередині"
+        return None, tr("can't tell which episodes it contains")
     if not covered:
-        return None, f"немає потрібних серій ({source})"
+        return None, tr("none of the missing episodes (%s)") % source
 
     affinity, affinity_note = release_affinity(rel, previous)
     if previous and affinity == 0:
         hours = ctx.cfg.other_release_after_hours
         waited = utcnow() - min(t["air"] for t in covered)
         if hours <= 0 or waited < timedelta(hours=hours):
-            return None, ("інша збірка (може бути інша озвучка), чекаю оновлення поточної роздачі"
-                          + (f" ще {hours - int(waited.total_seconds() // 3600)} год" if hours > 0 else ""))
-        affinity_note = f"інша збірка, поточна не оновлювалась {hours}+ год"
+            return None, (tr("different release (may have another dub), waiting for the current one "
+                             "to be updated")
+                          + (tr(" for another %d h") % (hours - int(waited.total_seconds() // 3600))
+                             if hours > 0 else ""))
+        affinity_note = tr("different release, the current one had no update for %d+ h") % hours
     return {"rel": rel, "covered": covered, "source": source, "understated": understated,
             "affinity": affinity, "affinity_note": affinity_note}, None
 
@@ -844,17 +877,17 @@ def remove_old_versions(ctx: Context, new_hash: str, label: str) -> bool:
     old = [t for t in pool
            if (t.get("hash") or "").lower() != new_hash and _same_location(t, new)]
     if not old:
-        log.info("%s: у qBittorrent немає старої версії в тій самій папці (%s). "
-                 "Якщо роздавальник змінив назву папки, торрент качається повністю.",
+        log.info(tr("%s: qBittorrent has no older version in the same folder (%s). If the "
+                    "uploader renamed the folder, the whole torrent is downloaded again."),
                  label, new.get("content_path") or new.get("name"))
         return True
     for torrent in old:
         if ctx.cfg.dry_run:
-            log.info("[DRY RUN] %s: прибрав би стару версію торрента «%s», файли лишаються",
+            log.info(tr('[DRY RUN] %s: would remove the old torrent version "%s", keeping the files'),
                      label, torrent.get("name"))
         else:
             ctx.qbit.delete_keep_files(torrent["hash"])
-            log.info("%s: стару версію торрента «%s» прибрано з qBittorrent, файли лишились",
+            log.info(tr('%s: old torrent version "%s" removed from qBittorrent, files kept'),
                      label, torrent.get("name"))
     return True
 
@@ -863,7 +896,8 @@ def handle_season(ctx: Context, series_id: int, season: int, title: str,
                   targets: list[dict], episode_ids: dict[int, int]) -> None:
     cfg, sonarr = ctx.cfg, ctx.sonarr
     label = f"{title} S{season:02d}"
-    log.info("%s: бракує %s, шукаю оновлений реліз…", label, fmt_nums(t["num"] for t in targets))
+    log.info(tr("%s: missing %s, looking for an updated release…"), label,
+             fmt_nums(t["num"] for t in targets))
 
     previous: list[dict] = []
     known_hashes: set[str] = set()
@@ -893,14 +927,15 @@ def handle_season(ctx: Context, series_id: int, season: int, title: str,
         if candidate:
             candidate["index"] = index
             candidates.append(candidate)
-            ctx.detail("  + %s [%s] — підходить: %s (%s; %s)", rel.get("title"), rel.get("indexer"),
+            ctx.detail(tr("  + %s [%s] — fits: %s (%s; %s)"), rel.get("title"), rel.get("indexer"),
                        fmt_nums(t["num"] for t in candidate["covered"]), candidate["source"],
                        candidate["affinity_note"])
         else:
             ctx.detail("  - %s [%s] — %s", rel.get("title"), rel.get("indexer"), reason)
 
     if not candidates:
-        log.info("%s: серед %d релізів немає оновлення з потрібними серіями", label, len(releases))
+        log.info(tr("%s: none of the %d releases is an update with the missing episodes"),
+                 label, len(releases))
         return
 
     # The release already on disk first (same dub, its files get re-used), then
@@ -908,12 +943,12 @@ def handle_season(ctx: Context, series_id: int, season: int, title: str,
     best = max(candidates, key=lambda c: (c["affinity"], len(c["covered"]), -c["index"]))
     rel = best["rel"]
     covered = best["covered"]
-    log.info("%s: беру «%s» [%s] — містить %s (за: %s; %s)", label, rel.get("title"),
+    log.info(tr('%s: grabbing "%s" [%s] — has %s (from: %s; %s)'), label, rel.get("title"),
              rel.get("indexer"), fmt_nums(t["num"] for t in covered), best["source"],
              best["affinity_note"])
 
     if cfg.dry_run:
-        log.info("[DRY RUN] %s: реліз не взято, бо увімкнено DRY_RUN", label)
+        log.info(tr("[DRY RUN] %s: not grabbed, because DRY_RUN is on"), label)
         return
 
     override = None
@@ -943,7 +978,7 @@ def handle_season(ctx: Context, series_id: int, season: int, title: str,
     }
     ctx.state["grabs"].append(entry)
     ctx.save()
-    log.info("%s: Sonarr передав реліз у qBittorrent", label)
+    log.info(tr("%s: Sonarr sent the release to qBittorrent"), label)
 
     deadline = time.monotonic() + cfg.grab_wait
     while time.monotonic() < deadline:
@@ -953,7 +988,8 @@ def handle_season(ctx: Context, series_id: int, season: int, title: str,
             break
         time.sleep(ctx.poll_seconds)
     if not entry["download_id"]:
-        log.info("%s: Sonarr ще не записав граб в історію, перевірю наступного запуску", label)
+        log.info(tr("%s: Sonarr has not recorded the grab in its history yet, checking again next time"),
+                 label)
         ctx.save()
         return
 
@@ -992,7 +1028,7 @@ def notify_imports(ctx: Context) -> None:
     if since is None:
         # First start: don't announce what was imported before the service existed.
         state["notify_since"] = now.isoformat()
-        log.info("Сповіщення: стежу за новими імпортами, починаючи з цього моменту")
+        log.info(tr("Notifications: watching for new imports from now on"))
         return
 
     records = ctx.sonarr.history_since(since - timedelta(minutes=5))  # overlap; deduped below
@@ -1029,23 +1065,23 @@ def notify_imports(ctx: Context) -> None:
         by_id = {e.get("id"): e for e in season_episodes}
         episodes = [by_id[i] for i in group["ids"] if i in by_id]
         if not ctx.cfg.notify_all_seasons and not season_still_airing(season_episodes, now):
-            ctx.detail("%s: сезон уже вийшов повністю, про %s сповістить Seerr", label,
+            ctx.detail(tr("%s: the season has fully aired, Seerr will announce %s"), label,
                        fmt_nums(e.get("episodeNumber", 0) for e in episodes))
         elif episodes:
             text, poster, button = build_episode_message(series, season, episodes,
                                                          ctx.cfg.seerr_url)
             numbers = fmt_nums(e.get("episodeNumber", 0) for e in episodes)
             if ctx.cfg.dry_run:
-                log.info("[DRY RUN] %s: надіслав би сповіщення про %s", label, numbers)
+                log.info(tr("[DRY RUN] %s: would send a notification about %s"), label, numbers)
             else:
                 try:
                     ctx.telegram.send(text, poster, button)
                 except ApiError as exc:
-                    log.warning("%s: %s; повторю наступного разу", label, exc)
+                    log.warning(tr("%s: %s; trying again next time"), label, exc)
                     earliest = min(group["dates"])
                     retry_from = earliest if retry_from is None else min(retry_from, earliest)
                     continue
-                log.info("%s: надіслано сповіщення в Telegram про %s", label, numbers)
+                log.info(tr("%s: sent a Telegram notification about %s"), label, numbers)
         for episode_id in group["ids"]:
             notified[str(episode_id)] = now.isoformat()
 
@@ -1101,11 +1137,13 @@ def process_pending(ctx: Context) -> None:
                         have = {e["id"] for e in episodes() if e.get("hasFile")}
                         if set(grab["target_episode_ids"]) <= have:
                             if ctx.cfg.dry_run:
-                                log.info("[DRY RUN] %s: прибрав би запис із черги Sonarr", label)
+                                log.info(tr("[DRY RUN] %s: would remove the entry from the Sonarr queue"),
+                                         label)
                             else:
                                 ctx.sonarr.remove_queue_item(record["id"])
-                                log.info("%s: нові серії імпортовано (%s), запис «Import blocked» "
-                                         "прибрано з черги, торрент далі роздається", label,
+                                log.info(tr('%s: new episodes imported (%s), "Import '
+                                            'blocked" entry removed from the queue, the '
+                                            "torrent keeps seeding"), label,
                                          fmt_nums(grab.get("target_numbers") or []))
                             grab["queue_done"] = True
         except ApiError as exc:
@@ -1114,7 +1152,7 @@ def process_pending(ctx: Context) -> None:
         if grab.get("old_checked") and grab.get("queue_done"):
             grab["done"] = True
         elif age > timedelta(days=7):
-            log.warning("%s: за тиждень не вдалося завершити обробку грабу, припиняю стежити", label)
+            log.warning(tr("%s: could not finish handling the grab within a week, giving up"), label)
             grab["done"] = True
 
     # Keep finished entries for a month: they stop the same release being grabbed twice.
@@ -1172,12 +1210,14 @@ def import_refused_episodes(ctx: Context, record: dict, season: int, episodes: l
         return set()
     numbers = fmt_nums(wanted[i] for i in importing)
     if ctx.cfg.dry_run:
-        log.info("[DRY RUN] %s: імпортував би %s із «%s»: файл уже завантажено, але Sonarr "
-                 "неправильно прочитав назву релізу", label, numbers, record.get("title"))
+        log.info(tr('[DRY RUN] %s: would import %s from "%s": the file is already '
+                    "downloaded, but Sonarr misread the release title"),
+                 label, numbers, record.get("title"))
     else:
         ctx.sonarr.manual_import(files)
-        log.info("%s: імпортую %s із «%s»: файл уже завантажено, але Sonarr неправильно "
-                 "прочитав назву релізу", label, numbers, record.get("title"))
+        log.info(tr('%s: importing %s from "%s": the file is already downloaded, but '
+                    "Sonarr misread the release title"),
+                 label, numbers, record.get("title"))
     return importing
 
 
@@ -1220,18 +1260,20 @@ def settle_blocked_downloads(ctx: Context) -> set[int]:
         episodes = ctx.sonarr.episodes(series_id, season)
         if not analyse_season(episodes, utcnow(), ctx.cfg)[0]:
             continue
-        label = f"{ctx.sonarr.series(series_id).get('title') or f'Серіал {series_id}'} S{season:02d}"
+        title = ctx.sonarr.series(series_id).get("title") or f"{tr('Series')} {series_id}"
+        label = f"{title} S{season:02d}"
         ids = set()
         if action == "import":
             ids = import_refused_episodes(ctx, record, season, episodes, label)
             importing |= ids
         elif ctx.cfg.dry_run:
-            log.info("[DRY RUN] %s: прибрав би «%s» із черги Sonarr: усі файли вже в бібліотеці",
+            log.info(tr('[DRY RUN] %s: would remove "%s" from the Sonarr queue: all files are '
+                        "in the library"),
                      label, record.get("title"))
         else:
             ctx.sonarr.remove_queue_item(record["id"])
-            log.info("%s: усі файли «%s» уже в бібліотеці, запис прибрано з черги Sonarr, "
-                     "торрент далі роздається", label, record.get("title"))
+            log.info(tr('%s: all files of "%s" are in the library, entry removed from the '
+                        "Sonarr queue, the torrent keeps seeding"), label, record.get("title"))
         ctx.settled[(download_id, action)] = (time.monotonic(), ids)
     return importing
 
@@ -1243,12 +1285,12 @@ def run_once(ctx: Context, search: bool = True) -> None:
     try:
         importing = settle_blocked_downloads(ctx)
     except ApiError as exc:
-        log.warning("Черга Sonarr: %s", exc)
+        log.warning(tr("Sonarr queue: %s"), exc)
     if ctx.telegram:
         try:
             notify_imports(ctx)
         except ApiError as exc:
-            log.warning("Сповіщення: %s", exc)
+            log.warning(tr("Notifications: %s"), exc)
     if search:
         search_pass(ctx, importing)
     ctx.save()
@@ -1262,9 +1304,9 @@ def search_pass(ctx: Context, importing: set[int] = frozenset()) -> None:
         series_id, season = ep.get("seriesId"), ep.get("seasonNumber")
         if not isinstance(series_id, int) or not isinstance(season, int) or season == 0:
             continue
-        groups[(series_id, season)] = (ep.get("series") or {}).get("title") or f"Серіал {series_id}"
+        groups[(series_id, season)] = (ep.get("series") or {}).get("title") or f"{tr('Series')} {series_id}"
     if not groups:
-        log.info("Пропущених серій немає")
+        log.info(tr("No missing episodes"))
         return
 
     active: set[int] = set(importing)
@@ -1278,12 +1320,12 @@ def search_pass(ctx: Context, importing: set[int] = frozenset()) -> None:
         ongoing, targets = analyse_season(episodes, now, cfg)
         label = f"{title} S{season:02d}"
         if not ongoing:
-            ctx.detail("%s: сезон не онгоїнг, пропускаю (це звичайна робота Sonarr)", label)
+            ctx.detail(tr("%s: the season is not airing, skipped (Sonarr handles it)"), label)
             continue
         if not targets:
             continue
         if any(t["id"] in active for t in targets):
-            log.info("%s: потрібні серії вже качаються або імпортуються, чекаю", label)
+            log.info(tr("%s: the missing episodes are already downloading or importing, waiting"), label)
             continue
         episode_ids = {e["episodeNumber"]: e["id"] for e in episodes
                        if isinstance(e.get("episodeNumber"), int)}
@@ -1297,13 +1339,339 @@ def search_pass(ctx: Context, importing: set[int] = frozenset()) -> None:
             log.error("%s S%02d: %s", title, season, exc)
         ctx.save()
     if len(work) > cfg.max_searches:
-        log.info("Ще %d сезонів перевірю наступного разу (MAX_SEARCHES_PER_RUN=%d)",
+        log.info(tr("Seasons left for the next time: %d (MAX_SEARCHES_PER_RUN=%d)"),
                  len(work) - cfg.max_searches, cfg.max_searches)
+
+
+# --------------------------------------------------------------------------- #
+# Translations of messages, looked up by the English text (see tr)
+# --------------------------------------------------------------------------- #
+
+TRANSLATIONS = {
+    "%s must be a number, not %r": {
+        "es": "%s debe ser un número, no %r",
+        "uk": "%s має бути числом, а зараз: %r"},
+    'TELEGRAM_TOPIC_ID: "%s" is not a topic number, posting in General': {
+        "es": "TELEGRAM_TOPIC_ID: «%s» no es un número de tema, se publicará en General",
+        "uk": "TELEGRAM_TOPIC_ID: «%s» не є номером теми, надсилатиму в General"},
+    "Sonarr is not reachable (%s): %s": {
+        "es": "No se puede conectar con Sonarr (%s): %s",
+        "uk": "Sonarr недоступний (%s): %s"},
+    "qBittorrent is not reachable (%s): %s": {
+        "es": "No se puede conectar con qBittorrent (%s): %s",
+        "uk": "qBittorrent недоступний (%s): %s"},
+    "Telegram is not reachable: %s": {
+        "es": "No se puede conectar con Telegram: %s",
+        "uk": "Telegram недоступний: %s"},
+    "Sonarr %s /%s: the reply is not JSON, check SONARR_URL": {
+        "es": "Sonarr %s /%s: la respuesta no es JSON, revisa SONARR_URL",
+        "uk": "Sonarr %s /%s: відповідь не JSON, перевірте SONARR_URL"},
+    "qBittorrent: logins are blocked for a while after failed attempts": {
+        "es": "qBittorrent: el inicio de sesión está bloqueado temporalmente tras varios "
+              "intentos fallidos",
+        "uk": "qBittorrent: вхід тимчасово заблоковано після невдалих спроб"},
+    "qBittorrent: login failed, check QBIT_USERNAME and QBIT_PASSWORD": {
+        "es": "qBittorrent: no se pudo iniciar sesión, revisa QBIT_USERNAME y QBIT_PASSWORD",
+        "uk": "qBittorrent: не вдалося увійти, перевірте QBIT_USERNAME і QBIT_PASSWORD"},
+    "Telegram %s failed (%s), trying a simpler message": {
+        "es": "Telegram %s falló (%s), se intenta un mensaje más simple",
+        "uk": "Telegram %s не вдалося (%s), пробую простіше"},
+    "Series": {
+        "es": "Serie",
+        "uk": "Серіал"},
+    "New episode": {
+        "es": "Nuevo episodio",
+        "uk": "Нова серія"},
+    "New episodes": {
+        "es": "Nuevos episodios",
+        "uk": "Нові серії"},
+    "Downloaded. It will appear in Jellyfin after the library scan.": {
+        "es": "Descargado. Aparecerá en Jellyfin cuando se escanee la biblioteca.",
+        "uk": "Завантажено, з'явиться в Jellyfin після сканування бібліотеки."},
+    "Open in Seerr": {
+        "es": "Abrir en Seerr",
+        "uk": "Відкрити в Seerr"},
+    "read by Sonarr": {
+        "es": "leído por Sonarr",
+        "uk": "розбір Sonarr"},
+    "release title": {
+        "es": "título del lanzamiento",
+        "uk": "назва релізу"},
+    "first download of the season": {
+        "es": "primera descarga de la temporada",
+        "uk": "перша роздача сезону"},
+    "same tracker topic": {
+        "es": "mismo hilo del tracker",
+        "uk": "та сама роздача"},
+    "tracker topic used before": {
+        "es": "hilo del tracker ya usado antes",
+        "uk": "раніше скачана роздача"},
+    "same release group (%s)": {
+        "es": "mismo grupo (%s)",
+        "uk": "та сама група (%s)"},
+    "different release": {
+        "es": "otro lanzamiento",
+        "uk": "інша збірка"},
+    "Could not read %s (%s), starting with an empty state": {
+        "es": "No se pudo leer %s (%s), se empieza desde cero",
+        "uk": "Не вдалося прочитати %s (%s), починаю з чистого стану"},
+    "not a torrent": {
+        "es": "no es un torrent",
+        "uk": "не торрент"},
+    "different season (%d)": {
+        "es": "otra temporada (%d)",
+        "uk": "інший сезон (%d)"},
+    "Sonarr did not match it to the series: %s": {
+        "es": "Sonarr no lo asoció a la serie: %s",
+        "uk": "Sonarr не зіставив його із серіалом: %s"},
+    "no reason given": {
+        "es": "sin motivo indicado",
+        "uk": "причину не вказано"},
+    "rejected: %s": {
+        "es": "rechazado: %s",
+        "uk": "відхилено: %s"},
+    "this exact torrent was already grabbed": {
+        "es": "este mismo torrent ya se descargó",
+        "uk": "саме цей торрент уже брали"},
+    "this version was already grabbed (no update yet)": {
+        "es": "esta versión ya se descargó (aún no hay actualización)",
+        "uk": "ця версія роздачі вже була взята (оновлення ще немає)"},
+    "this release was already grabbed": {
+        "es": "este lanzamiento ya se descargó",
+        "uk": "цей реліз уже брав"},
+    "release title, Sonarr saw only %s": {
+        "es": "título del lanzamiento, Sonarr solo vio %s",
+        "uk": "назва релізу, Sonarr побачив лише %s"},
+    "publish date": {
+        "es": "fecha de publicación",
+        "uk": "дата публікації"},
+    "can't tell which episodes it contains": {
+        "es": "no se sabe qué episodios contiene",
+        "uk": "не вдалося визначити, які серії всередині"},
+    "none of the missing episodes (%s)": {
+        "es": "no tiene los episodios que faltan (%s)",
+        "uk": "немає потрібних серій (%s)"},
+    "different release (may have another dub), waiting for the current one to be updated": {
+        "es": "otro lanzamiento (puede tener otro doblaje), se espera a que se actualice el "
+              "actual",
+        "uk": "інша збірка (може бути інша озвучка), чекаю оновлення поточної роздачі"},
+    " for another %d h": {
+        "es": " durante %d h más",
+        "uk": " ще %d год"},
+    "different release, the current one had no update for %d+ h": {
+        "es": "otro lanzamiento, el actual lleva %d+ h sin actualizarse",
+        "uk": "інша збірка, поточна не оновлювалась %d+ год"},
+    "%s: qBittorrent has no older version in the same folder (%s). If the uploader renamed the "
+    "folder, the whole torrent is downloaded again.": {
+        "es": "%s: qBittorrent no tiene una versión anterior en la misma carpeta (%s). Si el "
+              "autor cambió el nombre de la carpeta, el torrent se descarga entero.",
+        "uk": "%s: у qBittorrent немає старої версії в тій самій папці (%s). Якщо роздавальник "
+              "змінив назву папки, торрент качається повністю."},
+    '%s: new episodes imported (%s), "Import blocked" entry removed from the queue, the torrent '
+    "keeps seeding": {
+        "es": "%s: episodios nuevos importados (%s), entrada «Import blocked» quitada de la "
+              "cola, el torrent sigue compartiéndose",
+        "uk": "%s: нові серії імпортовано (%s), запис «Import blocked» прибрано з черги, торрент "
+              "далі роздається"},
+    '[DRY RUN] %s: would import %s from "%s": the file is already downloaded, but Sonarr misread '
+    "the release title": {
+        "es": "[DRY RUN] %s: importaría %s de «%s»: el archivo ya está descargado, pero Sonarr "
+              "leyó mal el título del lanzamiento",
+        "uk": "[DRY RUN] %s: імпортував би %s із «%s»: файл уже завантажено, але Sonarr "
+              "неправильно прочитав назву релізу"},
+    '%s: importing %s from "%s": the file is already downloaded, but Sonarr misread the release '
+    "title": {
+        "es": "%s: se importa %s de «%s»: el archivo ya está descargado, pero Sonarr leyó mal el "
+              "título del lanzamiento",
+        "uk": "%s: імпортую %s із «%s»: файл уже завантажено, але Sonarr неправильно прочитав "
+              "назву релізу"},
+    '%s: all files of "%s" are in the library, entry removed from the Sonarr queue, the torrent '
+    "keeps seeding": {
+        "es": "%s: todos los archivos de «%s» ya están en la biblioteca, entrada quitada de la "
+              "cola de Sonarr, el torrent sigue compartiéndose",
+        "uk": "%s: усі файли «%s» уже в бібліотеці, запис прибрано з черги Sonarr, торрент далі "
+              "роздається"},
+    '[DRY RUN] %s: would remove the old torrent version "%s", keeping the files': {
+        "es": "[DRY RUN] %s: quitaría la versión anterior del torrent «%s» sin borrar los "
+              "archivos",
+        "uk": "[DRY RUN] %s: прибрав би стару версію торрента «%s», файли лишаються"},
+    '%s: old torrent version "%s" removed from qBittorrent, files kept': {
+        "es": "%s: versión anterior del torrent «%s» quitada de qBittorrent, los archivos se "
+              "conservan",
+        "uk": "%s: стару версію торрента «%s» прибрано з qBittorrent, файли лишились"},
+    "%s: missing %s, looking for an updated release…": {
+        "es": "%s: falta %s, buscando un lanzamiento actualizado…",
+        "uk": "%s: бракує %s, шукаю оновлений реліз…"},
+    "  + %s [%s] — fits: %s (%s; %s)": {
+        "es": "  + %s [%s] — sirve: %s (%s; %s)",
+        "uk": "  + %s [%s] — підходить: %s (%s; %s)"},
+    "%s: none of the %d releases is an update with the missing episodes": {
+        "es": "%s: ninguno de los %d lanzamientos es una actualización con los episodios que "
+              "faltan",
+        "uk": "%s: серед %d релізів немає оновлення з потрібними серіями"},
+    '%s: grabbing "%s" [%s] — has %s (from: %s; %s)': {
+        "es": "%s: se descarga «%s» [%s] — contiene %s (según: %s; %s)",
+        "uk": "%s: беру «%s» [%s] — містить %s (за: %s; %s)"},
+    "[DRY RUN] %s: not grabbed, because DRY_RUN is on": {
+        "es": "[DRY RUN] %s: no se descarga porque DRY_RUN está activado",
+        "uk": "[DRY RUN] %s: реліз не взято, бо увімкнено DRY_RUN"},
+    "%s: Sonarr sent the release to qBittorrent": {
+        "es": "%s: Sonarr envió el lanzamiento a qBittorrent",
+        "uk": "%s: Sonarr передав реліз у qBittorrent"},
+    "%s: Sonarr has not recorded the grab in its history yet, checking again next time": {
+        "es": "%s: Sonarr aún no registró la descarga en su historial, se comprobará la próxima "
+              "vez",
+        "uk": "%s: Sonarr ще не записав граб в історію, перевірю наступного запуску"},
+    "Notifications: watching for new imports from now on": {
+        "es": "Notificaciones: a partir de ahora se avisará de las nuevas importaciones",
+        "uk": "Сповіщення: стежу за новими імпортами, починаючи з цього моменту"},
+    "%s: the season has fully aired, Seerr will announce %s": {
+        "es": "%s: la temporada ya se emitió completa, Seerr avisará de %s",
+        "uk": "%s: сезон уже вийшов повністю, про %s сповістить Seerr"},
+    "[DRY RUN] %s: would send a notification about %s": {
+        "es": "[DRY RUN] %s: enviaría una notificación sobre %s",
+        "uk": "[DRY RUN] %s: надіслав би сповіщення про %s"},
+    "%s: %s; trying again next time": {
+        "es": "%s: %s; se reintentará la próxima vez",
+        "uk": "%s: %s; повторю наступного разу"},
+    "%s: sent a Telegram notification about %s": {
+        "es": "%s: notificación enviada a Telegram sobre %s",
+        "uk": "%s: надіслано сповіщення в Telegram про %s"},
+    "[DRY RUN] %s: would remove the entry from the Sonarr queue": {
+        "es": "[DRY RUN] %s: quitaría la entrada de la cola de Sonarr",
+        "uk": "[DRY RUN] %s: прибрав би запис із черги Sonarr"},
+    "%s: could not finish handling the grab within a week, giving up": {
+        "es": "%s: no se pudo terminar de procesar la descarga en una semana, se deja de seguir",
+        "uk": "%s: за тиждень не вдалося завершити обробку грабу, припиняю стежити"},
+    '[DRY RUN] %s: would remove "%s" from the Sonarr queue: all files are in the library': {
+        "es": "[DRY RUN] %s: quitaría «%s» de la cola de Sonarr: todos los archivos ya están en "
+              "la biblioteca",
+        "uk": "[DRY RUN] %s: прибрав би «%s» із черги Sonarr: усі файли вже в бібліотеці"},
+    "Sonarr queue: %s": {
+        "es": "Cola de Sonarr: %s",
+        "uk": "Черга Sonarr: %s"},
+    "Notifications: %s": {
+        "es": "Notificaciones: %s",
+        "uk": "Сповіщення: %s"},
+    "No missing episodes": {
+        "es": "No faltan episodios",
+        "uk": "Пропущених серій немає"},
+    "%s: the season is not airing, skipped (Sonarr handles it)": {
+        "es": "%s: la temporada no está en emisión, se omite (de eso se encarga Sonarr)",
+        "uk": "%s: сезон не онгоїнг, пропускаю (це звичайна робота Sonarr)"},
+    "%s: the missing episodes are already downloading or importing, waiting": {
+        "es": "%s: los episodios que faltan ya se están descargando o importando, se espera",
+        "uk": "%s: потрібні серії вже качаються або імпортуються, чекаю"},
+    "Seasons left for the next time: %d (MAX_SEARCHES_PER_RUN=%d)": {
+        "es": "Temporadas pendientes para la próxima vez: %d (MAX_SEARCHES_PER_RUN=%d)",
+        "uk": "Ще %d сезонів перевірю наступного разу (MAX_SEARCHES_PER_RUN=%d)"},
+    "%s %s: connected": {
+        "es": "%s %s: conectado",
+        "uk": "%s %s: з'єднання є"},
+    "%s does not answer yet, waiting for it to start (up to %d s)…": {
+        "es": "%s aún no responde, se espera a que arranque (hasta %d s)…",
+        "uk": "%s ще не відповідає, чекаю на запуск (до %d с)…"},
+    "Gets new episodes of airing shows from updated torrents through Sonarr": {
+        "es": "Descarga a través de Sonarr los episodios nuevos de series en emisión desde "
+              "torrents que se actualizan",
+        "uk": "Докачує нові серії онгоїнгів з оновлюваних торрентів через Sonarr"},
+    "run one pass and exit": {
+        "es": "una sola pasada y salir",
+        "uk": "один прохід і вихід"},
+    "only show what would be done (overrides DRY_RUN)": {
+        "es": "solo mostrar lo que se haría (tiene prioridad sobre DRY_RUN)",
+        "uk": "лише показати, що було б зроблено (перекриває DRY_RUN)"},
+    "detailed log": {
+        "es": "registro detallado",
+        "uk": "докладні логи"},
+    "SONARR_URL and SONARR_API_KEY must be set": {
+        "es": "Hay que indicar SONARR_URL y SONARR_API_KEY",
+        "uk": "Потрібно задати SONARR_URL і SONARR_API_KEY"},
+    "QBIT_URL is not set: old torrent versions won't be removed automatically": {
+        "es": "QBIT_URL no está definido: las versiones anteriores de los torrents no se "
+              "quitarán automáticamente",
+        "uk": "QBIT_URL не задано: старі версії торрентів не прибиратимуться автоматично"},
+    "Telegram notifications: on (chats: %d)": {
+        "es": "Notificaciones de Telegram: activadas (chats: %d)",
+        "uk": "Сповіщення в Telegram: увімкнено (%d чат.)"},
+    "Telegram notifications are off: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set": {
+        "es": "Notificaciones de Telegram desactivadas: falta TELEGRAM_BOT_TOKEN o "
+              "TELEGRAM_CHAT_ID",
+        "uk": "Сповіщення в Telegram вимкнено: не задано TELEGRAM_BOT_TOKEN або TELEGRAM_CHAT_ID"},
+    "Unexpected error during the pass": {
+        "es": "Error inesperado durante la pasada",
+        "uk": "Непередбачена помилка під час проходу"},
+    "Next search for updates in %d min": {
+        "es": "Próxima búsqueda de actualizaciones en %d min",
+        "uk": "Наступний пошук оновлень через %d хв"},
+    "Language: %s (as in %s)": {
+        "es": "Idioma: %s (como en %s)",
+        "uk": "Мова: %s (як у %s)"},
+    "Language: %s. To change it, set LANGUAGE to one of: %s": {
+        "es": "Idioma: %s. Para cambiarlo, define LANGUAGE con uno de: %s",
+        "uk": "Мова: %s. Щоб змінити, задайте LANGUAGE, один із варіантів: %s"},
+    'LANGUAGE: "%s" is not supported (%s), choosing automatically': {
+        "es": "LANGUAGE: «%s» no está disponible (%s), se elige automáticamente",
+        "uk": "LANGUAGE: «%s» не підтримується (%s), обираю автоматично"},
+    "Could not get the language from %s: %s": {
+        "es": "No se pudo obtener el idioma de %s: %s",
+        "uk": "Не вдалося дізнатися мову з %s: %s"},
+}
 
 
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
+
+def seerr_language(url: str) -> str:
+    """Display language from Seerr's public settings, which need no login."""
+    try:
+        req = urllib.request.Request(f"{url}/api/v1/settings/public",
+                                     headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return language_code(str(json.loads(resp.read()).get("locale") or ""))
+    except (*NETWORK_ERRORS, ValueError, AttributeError) as exc:
+        raise ApiError(str(network_reason(exc))) from None
+
+
+def detect_language(seerr_url: str, sonarr: Sonarr, current: str) -> tuple[str, str | None]:
+    """The language Seerr or else Sonarr is set to, and which of them it came from.
+
+    Both start out in English, so English there doesn't tell that anyone chose it.
+    """
+    apps = [("Sonarr", sonarr.ui_language)]
+    if seerr_url:
+        apps.insert(0, ("Seerr", lambda: seerr_language(seerr_url)))
+    for app, ask in apps:
+        try:
+            code = ask()
+        except ApiError as exc:
+            log.debug(tr("Could not get the language from %s: %s"), app, exc)
+            if current != "en":
+                return current, None  # don't switch just because an app is down
+            continue
+        if code and code != "en":
+            return code, app
+    return "en", None
+
+
+def update_language(cfg: Config, sonarr: Sonarr, state: dict, announce: bool = False) -> None:
+    """Follow the language of Seerr or Sonarr, unless LANGUAGE is set."""
+    if cfg.language:
+        return
+    current = state.get("language") or "en"
+    code, app = detect_language(cfg.seerr_url, sonarr, current)
+    set_language(code)
+    if code != current:
+        state["language"] = code
+        if not cfg.dry_run:
+            save_state(cfg.state_file, state)
+    if app and (announce or code != current):
+        log.info(tr("Language: %s (as in %s)"), LANGUAGES[code], app)
+    elif announce or code != current:
+        log.info(tr("Language: %s. To change it, set LANGUAGE to one of: %s"), LANGUAGES[code],
+                 ", ".join(LANGUAGES))
+
 
 def check_connection(name: str, version, wait_seconds: int, poll_seconds: float = 5.0) -> None:
     """Log whether a service answers, giving it time to start.
@@ -1315,14 +1683,15 @@ def check_connection(name: str, version, wait_seconds: int, poll_seconds: float 
     announced = False
     while True:
         try:
-            log.info("%s %s: з'єднання є", name, version())
+            log.info(tr("%s %s: connected"), name, version())
             return
         except Unreachable as exc:
             if time.monotonic() >= deadline:
                 log.error("%s", exc)
                 return
             if not announced:
-                log.info("%s ще не відповідає, чекаю на запуск (до %d с)…", name, wait_seconds)
+                log.info(tr("%s does not answer yet, waiting for it to start (up to %d s)…"),
+                         name, wait_seconds)
                 announced = True
         except ApiError as exc:
             log.error("%s", exc)
@@ -1331,12 +1700,13 @@ def check_connection(name: str, version, wait_seconds: int, poll_seconds: float 
 
 
 def main(argv: list[str] | None = None) -> int:
+    set_language(language_code(_env("LANGUAGE") or ""))
     parser = argparse.ArgumentParser(
-        description="Докачує нові серії онгоїнгів з оновлюваних торрентів через Sonarr")
-    parser.add_argument("--once", action="store_true", help="один прохід і вихід")
+        description=tr("Gets new episodes of airing shows from updated torrents through Sonarr"))
+    parser.add_argument("--once", action="store_true", help=tr("run one pass and exit"))
     parser.add_argument("--dry-run", action="store_true",
-                        help="лише показати, що було б зроблено (перекриває DRY_RUN)")
-    parser.add_argument("--verbose", action="store_true", help="докладні логи")
+                        help=tr("only show what would be done (overrides DRY_RUN)"))
+    parser.add_argument("--verbose", action="store_true", help=tr("detailed log"))
     args = parser.parse_args(argv)
 
     cfg = Config()
@@ -1348,8 +1718,16 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
     if not cfg.sonarr_url or not cfg.sonarr_key:
-        log.error("Потрібно задати SONARR_URL і SONARR_API_KEY")
+        log.error(tr("SONARR_URL and SONARR_API_KEY must be set"))
         return 2
+
+    state = load_state(cfg.state_file)
+    if not cfg.language:
+        asked_for = _env("LANGUAGE") or "auto"
+        if asked_for.lower() != "auto":
+            log.warning(tr('LANGUAGE: "%s" is not supported (%s), choosing automatically'),
+                        asked_for, ", ".join(LANGUAGES))
+        set_language(state.get("language"))
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
@@ -1358,26 +1736,29 @@ def main(argv: list[str] | None = None) -> int:
 
     log.info("sonarr-ongoing-updater %s%s", __version__, " [DRY RUN]" if cfg.dry_run else "")
     check_connection("Sonarr", lambda: sonarr.status().get("version", "?"), cfg.startup_wait)
+    update_language(cfg, sonarr, state, announce=True)
     if qbit:
         check_connection("qBittorrent", qbit.version, cfg.startup_wait)
     else:
-        log.warning("QBIT_URL не задано: старі версії торрентів не прибиратимуться автоматично")
+        log.warning(tr("QBIT_URL is not set: old torrent versions won't be removed automatically"))
 
     telegram = None
     if cfg.telegram_token and cfg.telegram_chat_ids:
         telegram = Telegram(cfg.telegram_api, cfg.telegram_token, cfg.telegram_chat_ids,
                             cfg.telegram_topic_ids)
-        log.info("Сповіщення в Telegram: увімкнено (%d чат.)", len(cfg.telegram_chat_ids))
+        log.info(tr("Telegram notifications: on (chats: %d)"), len(cfg.telegram_chat_ids))
     else:
-        log.info("Сповіщення в Telegram вимкнено: не задано TELEGRAM_BOT_TOKEN або TELEGRAM_CHAT_ID")
+        log.info(tr("Telegram notifications are off: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set"))
 
-    ctx = Context(cfg, sonarr, qbit, load_state(cfg.state_file), telegram=telegram)
+    ctx = Context(cfg, sonarr, qbit, state, telegram=telegram)
     # Imports, notifications and cleanup every CHECK_MINUTES; tracker searches
     # only every INTERVAL_MINUTES so the trackers aren't hammered.
     tick = max(1, min(cfg.check_minutes, cfg.interval))
     last_search: float | None = None
     while True:
         search = last_search is None or time.monotonic() - last_search >= cfg.interval * 60 - 30
+        if search and last_search is not None:
+            update_language(cfg, sonarr, state)
         try:
             run_once(ctx, search=search)
         except Unreachable as exc:
@@ -1387,10 +1768,10 @@ def main(argv: list[str] | None = None) -> int:
         except ApiError as exc:
             log.error("%s", exc)
         except Exception:  # keep the service alive whatever happens in one pass
-            log.exception("Непередбачена помилка під час проходу")
+            log.exception(tr("Unexpected error during the pass"))
         if search:
             last_search = time.monotonic()
-            log.info("Наступний пошук оновлень через %d хв", cfg.interval)
+            log.info(tr("Next search for updates in %d min"), cfg.interval)
         if args.once:
             return 0
         time.sleep(tick * 60)

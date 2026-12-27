@@ -4,6 +4,16 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-27
+
+### Added
+
+- Log lines, command-line help and Telegram messages in English and Spanish, besides Ukrainian. Choose with `LANGUAGE` (`en`, `es` or `uk`). Without it, the language of Seerr is used, then that of Sonarr, then English.
+
+### Changed
+
+- Messages are no longer always in Ukrainian. To keep that whatever Seerr and Sonarr are set to, add `LANGUAGE=uk`.
+
 ## [1.4.0] - 2026-12-27
 
 ### Added
@@ -53,8 +63,9 @@ First version published on GitHub.
 - A Telegram message with poster and "Open in Seerr" button for every new episode of an airing season.
 - Docker image for `amd64` and `arm64`, published to GitHub Container Registry.
 
-[Unreleased]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/3ce2957...HEAD
-[1.4.0]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/77067f9...3ce2957
+[Unreleased]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/mike-zaz/sonarr-ongoing-updater/releases/tag/v1.5.0
+[1.4.0]: https://github.com/mike-zaz/sonarr-ongoing-updater/releases/tag/v1.4.0
 [1.3.1]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/7d2091c...77067f9
 [1.3.0]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/24fdf64...7d2091c
 [1.2.1]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/87bc1cb...24fdf64
