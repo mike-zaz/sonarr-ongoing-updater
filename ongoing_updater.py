@@ -20,7 +20,9 @@ For every *ongoing* season that has aired but missing episodes this service:
      what is new,
   5. after the import, removes the leftover "import blocked" queue entry from
      Sonarr (the torrent keeps seeding),
-  6. optionally sends a Telegram message for every new episode of a season
+  6. does the same for a download Sonarr grabbed on its own, and first imports
+     the episodes Sonarr refused because it misread the release name,
+  7. optionally sends a Telegram message for every new episode of a season
      that is still airing, whoever grabbed it (Seerr only notifies once a
      whole season is available).
 
@@ -44,7 +46,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 log = logging.getLogger("ongoing-updater")
 UTC = timezone.utc
@@ -291,6 +293,16 @@ class Sonarr:
         return self._request("POST", "release",
                              body={"guid": guid, "indexerId": indexer_id, **(override or {})})
 
+    def manual_import_files(self, download_id: str) -> list:
+        return self._request("GET", "manualimport", {"downloadId": download_id},
+                             timeout=self.search_timeout) or []
+
+    def manual_import(self, files: list[dict]) -> None:
+        # What the Import button of the Manual Import window sends. "auto" copies or
+        # hardlinks while the torrent is seeding, so its own files stay in place.
+        self._request("POST", "command",
+                      body={"name": "ManualImport", "files": files, "importMode": "auto"})
+
     def remove_queue_item(self, queue_id: int) -> None:
         self._request("DELETE", f"queue/{queue_id}",
                       {"removeFromClient": "false", "blocklist": "false"})
@@ -513,6 +525,11 @@ def sonarr_episodes(rel: dict) -> set[int]:
 _STRICT_RANGE_RE = re.compile(r"\bS(?P<s>\d{1,2})E(?P<a>\d{1,4})-(?:S\d{1,2})?E?(?P<b>\d{1,4})(?!\w)", re.I)
 
 
+def strict_ranges(title: str | None, season: int) -> list[set[int]]:
+    return [set(range(int(m.group("a")), int(m.group("b")) + 1))
+            for m in _STRICT_RANGE_RE.finditer(title or "") if int(m.group("s")) == season]
+
+
 def understated_episodes(rel: dict, season: int, episode_ids: dict[int, int]) -> set[int] | None:
     """The full episode range of a release Sonarr took for fewer episodes, else None.
 
@@ -523,9 +540,8 @@ def understated_episodes(rel: dict, season: int, episode_ids: dict[int, int]) ->
     seen = sonarr_episodes(rel)
     if rel.get("fullSeason") or not seen:
         return None
-    for match in _STRICT_RANGE_RE.finditer(rel.get("title") or ""):
-        claimed = set(range(int(match.group("a")), int(match.group("b")) + 1))
-        if int(match.group("s")) == season and seen < claimed and claimed <= set(episode_ids):
+    for claimed in strict_ranges(rel.get("title"), season):
+        if seen < claimed and claimed <= set(episode_ids):
             return claimed
     return None
 
@@ -658,6 +674,8 @@ class Context:
         self.state = state
         self.poll_seconds = poll_seconds
         self.telegram = telegram
+        # Blocked downloads dealt with lately: key -> (when, episode ids being imported).
+        self.settled: dict[tuple[str, str], tuple[float, set[int]]] = {}
 
     def save(self) -> None:
         if not self.cfg.dry_run:
@@ -1085,20 +1103,138 @@ def process_pending(ctx: Context) -> None:
                           if not g.get("done") or (parse_dt(g.get("grabbed_at")) or now) > cutoff]
 
 
+# --------------------------------------------------------------------------- #
+# Downloads Sonarr grabbed itself and can't complete
+# --------------------------------------------------------------------------- #
+
+NOT_IN_GRAB = "not found in the grabbed release"
+ALREADY_ON_DISK = ("already imported", "not an upgrade")
+SETTLE_RETRY_SECONDS = 3600
+
+
+def import_refused_episodes(ctx: Context, record: dict, season: int, episodes: list,
+                            label: str) -> set[int]:
+    """Import episodes Sonarr refused only because it misread the name of the release it grabbed.
+
+    Sonarr reads "S1E1-2" as episode 1 and then rejects the file of episode 2. A file is
+    taken only if that is Sonarr's sole objection, the grabbed title does include the
+    episode, and the episode is monitored and missing. Returns the episode ids.
+    """
+    download_id = record["downloadId"]
+    claimed: set[int] = set()
+    for item in ctx.sonarr.history(record["seriesId"], season):
+        if (item.get("eventType") == "grabbed"
+                and (item.get("downloadId") or "").lower() == download_id.lower()):
+            claimed = claimed.union(*strict_ranges(item.get("sourceTitle"), season))
+    wanted = {e["id"]: e["episodeNumber"] for e in episodes
+              if e.get("monitored") and not e.get("hasFile") and e.get("episodeNumber") in claimed}
+    if not wanted:
+        return set()
+
+    files: list[dict] = []
+    importing: set[int] = set()
+    for item in ctx.sonarr.manual_import_files(download_id):
+        ids = {e.get("id") for e in item.get("episodes") or []}
+        reasons = rejection_texts(item)
+        if (not ids or not ids <= set(wanted) or ids & importing or not item.get("quality")
+                or (item.get("series") or {}).get("id") != record["seriesId"]
+                or not reasons or any(NOT_IN_GRAB not in r.lower() for r in reasons)):
+            continue
+        importing |= ids
+        files.append({"path": item.get("path"), "folderName": item.get("folderName"),
+                      "seriesId": record["seriesId"], "episodeIds": sorted(ids),
+                      "quality": item["quality"], "languages": item.get("languages") or [],
+                      "releaseGroup": item.get("releaseGroup"),
+                      "indexerFlags": item.get("indexerFlags") or 0,
+                      "releaseType": item.get("releaseType") or "unknown",
+                      "downloadId": download_id})
+    if not files:
+        return set()
+    numbers = fmt_nums(wanted[i] for i in importing)
+    if ctx.cfg.dry_run:
+        log.info("[DRY RUN] %s: імпортував би %s із «%s»: файл уже завантажено, але Sonarr "
+                 "неправильно прочитав назву релізу", label, numbers, record.get("title"))
+    else:
+        ctx.sonarr.manual_import(files)
+        log.info("%s: імпортую %s із «%s»: файл уже завантажено, але Sonarr неправильно "
+                 "прочитав назву релізу", label, numbers, record.get("title"))
+    return importing
+
+
+def settle_blocked_downloads(ctx: Context) -> set[int]:
+    """Finish downloads of airing seasons that Sonarr grabbed itself and left "Import blocked".
+
+    Sonarr keeps a download in its queue until every episode it expects has been imported.
+    A torrent named like a whole season never gets there while the season airs, and all that
+    time Sonarr rejects every newer version with "Release in queue". Returns the ids of the
+    episodes being imported.
+    """
+    importing: set[int] = set()
+    seen = {g.get("download_id") for g in ctx.state["grabs"] if not g.get("done")}
+    for record in ctx.sonarr.queue():
+        download_id = (record.get("downloadId") or "").lower()
+        series_id, season = record.get("seriesId"), record.get("seasonNumber")
+        if (not download_id or download_id in seen
+                or not isinstance(series_id, int) or not isinstance(season, int)
+                or (record.get("status") or "").lower() != "completed"
+                or (record.get("trackedDownloadState") or "").lower()
+                not in ("importblocked", "importpending")):
+            continue
+        seen.add(download_id)
+
+        # One list of complaints per file of the download.
+        files = [" ".join(map(str, m["messages"])).lower()
+                 for m in record.get("statusMessages") or [] if m.get("messages")]
+        left = [text for text in files if not any(p in text for p in ALREADY_ON_DISK)]
+        if any(NOT_IN_GRAB in text for text in left):
+            action = "import"
+        elif files and not left and ctx.cfg.cleanup_queue:
+            action = "cleanup"
+        else:
+            continue  # nothing to do, or a problem that is the user's to solve
+        when, ids = ctx.settled.get((download_id, action), (None, set()))
+        if when is not None and time.monotonic() - when < SETTLE_RETRY_SECONDS:
+            importing |= ids
+            continue
+
+        episodes = ctx.sonarr.episodes(series_id, season)
+        if not analyse_season(episodes, utcnow(), ctx.cfg)[0]:
+            continue
+        label = f"{ctx.sonarr.series(series_id).get('title') or f'Серіал {series_id}'} S{season:02d}"
+        ids = set()
+        if action == "import":
+            ids = import_refused_episodes(ctx, record, season, episodes, label)
+            importing |= ids
+        elif ctx.cfg.dry_run:
+            log.info("[DRY RUN] %s: прибрав би «%s» із черги Sonarr: усі файли вже в бібліотеці",
+                     label, record.get("title"))
+        else:
+            ctx.sonarr.remove_queue_item(record["id"])
+            log.info("%s: усі файли «%s» уже в бібліотеці, запис прибрано з черги Sonarr, "
+                     "торрент далі роздається", label, record.get("title"))
+        ctx.settled[(download_id, action)] = (time.monotonic(), ids)
+    return importing
+
+
 def run_once(ctx: Context, search: bool = True) -> None:
     """One pass: finish earlier grabs, send notifications, and (if `search`) look for updates."""
     process_pending(ctx)
+    importing: set[int] = set()
+    try:
+        importing = settle_blocked_downloads(ctx)
+    except ApiError as exc:
+        log.warning("Черга Sonarr: %s", exc)
     if ctx.telegram:
         try:
             notify_imports(ctx)
         except ApiError as exc:
             log.warning("Сповіщення: %s", exc)
     if search:
-        search_pass(ctx)
+        search_pass(ctx, importing)
     ctx.save()
 
 
-def search_pass(ctx: Context) -> None:
+def search_pass(ctx: Context, importing: set[int] = frozenset()) -> None:
     cfg = ctx.cfg
     now = utcnow()
     groups: dict[tuple[int, int], str] = {}
@@ -1111,7 +1247,7 @@ def search_pass(ctx: Context) -> None:
         log.info("Пропущених серій немає")
         return
 
-    active: set[int] = set()
+    active: set[int] = set(importing)
     for record in ctx.sonarr.queue():
         if is_active_download(record):
             active |= queue_episode_ids(record)
@@ -1127,7 +1263,7 @@ def search_pass(ctx: Context) -> None:
         if not targets:
             continue
         if any(t["id"] in active for t in targets):
-            log.info("%s: потрібні серії вже качаються, чекаю", label)
+            log.info("%s: потрібні серії вже качаються або імпортуються, чекаю", label)
             continue
         episode_ids = {e["episodeNumber"]: e["id"] for e in episodes
                        if isinstance(e.get("episodeNumber"), int)}

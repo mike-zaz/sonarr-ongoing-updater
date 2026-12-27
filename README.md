@@ -17,7 +17,12 @@ Every `INTERVAL_MINUTES`, for each season that is still airing and has aired epi
 4. Removes the previous version of the torrent from qBittorrent, keeping the files. The new torrent picks the files up and downloads only the new episode.
 5. After the import, removes the "Import blocked" entry from Sonarr's queue. Sonarr marks the old episodes as "not an upgrade"; the torrent keeps seeding.
 
-Every `CHECK_MINUTES` it also sends a Telegram message for each newly imported episode of a season that is still airing (see Notifications).
+Every `CHECK_MINUTES` it also looks after downloads of these seasons that Sonarr grabbed on its own and left as "Import blocked":
+
+- Imports an episode that Sonarr refused only because it misread the release name (`Episode 1x02 was not found in the grabbed release`, see Limitations).
+- Once every file of the download is in the library, removes the entry from Sonarr's queue. Otherwise Sonarr would reject each newer version with "Release in queue" until the season ends. The torrent and its files stay.
+
+On the same schedule it sends a Telegram message for each newly imported episode of a season that is still airing (see Notifications).
 
 Example log (log lines and Telegram messages are in Ukrainian):
 
@@ -155,7 +160,7 @@ and update with `docker compose up -d --build sonarr-ongoing-updater`.
 | `MIN_HOURS_SINCE_AIR` | 1 | Don't search for an episode that aired less than N hours ago |
 | `MAX_SEARCHES_PER_RUN` | 10 | Maximum searches per pass, to go easy on the trackers |
 | `REMOVE_OLD_TORRENT` | true | Remove the previous torrent version (files stay) |
-| `CLEANUP_QUEUE` | true | Remove the "Import blocked" entry once the new episodes are imported |
+| `CLEANUP_QUEUE` | true | Remove the "Import blocked" entry once the episodes of a download are imported |
 | `GUESS_BY_PUBLISH_DATE` | true | If the title doesn't say which episodes a release holds, assume it holds every episode aired before it was published |
 | `EXTRA_OVERRIDABLE_REJECTIONS` | empty | Extra Sonarr rejection texts to ignore, comma separated |
 | `SEARCH_TIMEOUT_SECONDS` | 300 | Timeout for a search through Prowlarr |
@@ -173,8 +178,8 @@ and update with `docker compose up -d --build sonarr-ongoing-updater`.
 ## Limitations
 
 - Episode numbers come from Sonarr's parser. For releases Sonarr sees as a full season they are read from the title: `S01E01-06`, `Серии: 1-6 из 10`, `серії 1-8 з 12`, `[1-4 of 8]` and similar. Absolute anime numbering is not recognised in titles.
-- Sonarr reads `S1E1-2`, the form Prowlarr gives Toloka torrents, as episode 1 only. The service takes the full range from the title and names every episode when it grabs, because Sonarr imports only the episodes listed in the grab.
-- Releases Sonarr can't match to a series (`Unknown Series`) are skipped, for example titles that start with the Ukrainian name. For Toloka, turn on **Strip Cyrillic Letters** in the Prowlarr indexer.
+- Sonarr reads `S1E1-2`, the form Prowlarr gives Toloka torrents, as episode 1 only. The service takes the full range from the title and names every episode when it grabs, because Sonarr imports only the episodes listed in the grab. If Sonarr grabbed such a release itself, the service imports the episodes it left out.
+- Releases Sonarr can't match to a series (`Unknown Series`) are skipped, for example titles that start with the Ukrainian name. For Toloka and Mazepa, turn on **Strip Cyrillic Letters** in the Prowlarr indexer.
 - If the uploader renames the root folder when updating the torrent, qBittorrent downloads the whole season again. The service then leaves the old version alone and logs a warning.
 - Tested against mock Sonarr v4, qBittorrent and Telegram APIs. Run it with `DRY_RUN` on a real server first.
 

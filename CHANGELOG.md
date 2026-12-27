@@ -4,6 +4,16 @@ Notable changes to this project. The format follows [Keep a Changelog](https://k
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-27
+
+### Added
+
+- Episodes that Sonarr downloaded but refused to import because it misread the release name (`Episode 1x02 was not found in the grabbed release`) are now imported.
+
+### Fixed
+
+- A season torrent that Sonarr had grabbed itself stayed in its queue as "Import blocked", and Sonarr rejected every newer version with "Release in queue" until the season ended. The entry is now removed once all files of the download are in the library. `CLEANUP_QUEUE=false` turns this off.
+
 ## [1.2.1] - 2026-12-27
 
 ### Added
@@ -31,6 +41,7 @@ First version published on GitHub.
 - A Telegram message with poster and "Open in Seerr" button for every new episode of an airing season.
 - Docker image for `amd64` and `arm64`, published to GitHub Container Registry.
 
-[Unreleased]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/mike-zaz/sonarr-ongoing-updater/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/mike-zaz/sonarr-ongoing-updater/releases/tag/v1.3.0
 [1.2.1]: https://github.com/mike-zaz/sonarr-ongoing-updater/releases/tag/v1.2.1
 [1.2.0]: https://github.com/mike-zaz/sonarr-ongoing-updater/releases/tag/v1.2.0

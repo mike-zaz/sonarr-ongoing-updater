@@ -52,6 +52,9 @@ class World:
         self.button_fails = False
         self.qbit_modern = False  # login replies of qBittorrent 5.2+
         self.imports = []  # history records served by /history/since
+        self.manual_files = []  # what Manual Import lists for a download
+        self.commands = []
+        self.on_command = None
 
 
 def record_import(world, episode_ids, date=None, upgrade=False):
@@ -132,6 +135,9 @@ def make_handlers(world):
             if path == "/api/v3/queue":
                 return self._send(200, {"page": 1, "totalRecords": len(world.queue),
                                         "records": world.queue})
+            if path == "/api/v3/manualimport":
+                return self._send(200, [f for f in world.manual_files
+                                        if f["downloadId"] == q["downloadId"]])
             if path == "/api/v3/release":
                 world.searches += 1
                 return self._send(200, world.releases)
@@ -147,6 +153,11 @@ def make_handlers(world):
                 if world.on_grab:
                     world.on_grab(world, body)
                 return self._send(200, body)
+            if path == "/api/v3/command":
+                world.commands.append(body)
+                if world.on_command:
+                    world.on_command(world, body)
+                return self._send(201, {"id": 1, "name": body["name"]})
             self._send(404)
 
         def do_DELETE(self):
@@ -575,6 +586,133 @@ class RangeSonarrMisreads(Base):
         self.world.releases = [{**self.rel("Гаррі Поттер / Harry Potter (S1E1-2) (2026) 1080p",
                                            rejections=("Unknown Series",)), "downloadAllowed": False}]
         self.assertIn("Sonarr не зіставив його із серіалом: Unknown Series", self.dry_run_log())
+
+
+class BlockedBySonarr(Base):
+    """Sonarr grabbed "(S1E1-2)" itself, took it for E01 and refused the file of E02."""
+
+    NAME = "Harry.Potter.S01.1080p.WEB-DL.Ukr.Eng"
+    TITLE = "Harry Potter (S1E1-2) (2026) WEB-DL 1080p H.264 Ukr/Eng | sub Ukr/Eng (S1E1-2)"
+    IMPORTED = "Episode file already imported at 12/25/2026 11:46:45"
+    REFUSED = f"Episode 1x02 was not found in the grabbed release: {TITLE}"
+
+    def setUp(self):
+        super().setUp()
+        w = self.world
+        w.episodes = make_episodes(files_upto=1, aired_upto=2, total=8)
+        w.torrents = [{**OLD_TORRENT, "name": self.NAME}]
+        w.history = old_grab_history()
+        w.history[0]["sourceTitle"] = self.TITLE
+        w.manual_files = [self.file(1, self.IMPORTED), self.file(2, self.REFUSED)]
+        self.block([self.IMPORTED], [self.REFUSED])
+        w.on_command = self.imports_the_file
+
+    def file(self, number, *reasons):
+        return {"path": f"/downloads/tv/{self.NAME}/Harry.Potter.2026.S01E0{number}.mkv",
+                "folderName": self.NAME, "series": {"id": 1}, "seasonNumber": 1,
+                "episodes": [{"id": 100 + number}], "quality": {"quality": {"id": 3}},
+                "languages": [{"id": 30}], "releaseGroup": None, "indexerFlags": 0,
+                "releaseType": "singleEpisode", "downloadId": "AAAA1111",
+                "rejections": [{"reason": r, "type": "permanent"} for r in reasons]}
+
+    def block(self, *files):
+        """The torrent is named like a season, so Sonarr queues it for all eight episodes."""
+        messages = [{"title": "One or more episodes expected in this release were not imported "
+                              "or missing from the release", "messages": []}]
+        messages += [{"title": f"E{n}.mkv", "messages": m} for n, m in enumerate(files, 1)]
+        self.world.queue = [
+            {"id": 900 + n, "seriesId": 1, "seasonNumber": 1, "episodeId": 100 + n,
+             "title": self.NAME, "downloadId": "AAAA1111", "status": "completed",
+             "trackedDownloadState": "importBlocked", "trackedDownloadStatus": "warning",
+             "statusMessages": messages} for n in range(1, 9)]
+
+    def imports_the_file(self, world, body):
+        ids = [i for f in body["files"] for i in f["episodeIds"]]
+        record_import(world, ids)
+        # Sonarr checks every rule, so the old complaint stays next to the new one.
+        self.block([self.IMPORTED], [self.REFUSED, self.IMPORTED])
+
+    def test_whole_story(self):
+        w, ctx = self.world, self.ctx()
+        ou.run_once(ctx)
+        self.assertEqual(len(w.commands), 1)
+        self.assertEqual((w.commands[0]["name"], w.commands[0]["importMode"]), ("ManualImport", "auto"))
+        [sent] = w.commands[0]["files"]
+        self.assertEqual(sent, {
+            "path": f"/downloads/tv/{self.NAME}/Harry.Potter.2026.S01E02.mkv",
+            "folderName": self.NAME, "seriesId": 1, "episodeIds": [102],
+            "quality": {"quality": {"id": 3}}, "languages": [{"id": 30}], "releaseGroup": None,
+            "indexerFlags": 0, "releaseType": "singleEpisode", "downloadId": "AAAA1111"})
+        self.assertEqual((w.searches, w.deleted_queue), (0, []))
+
+        # Next check: everything is on disk, so the entry goes and the torrent stays.
+        ou.run_once(ctx, search=False)
+        self.assertEqual(w.deleted_queue, [(901, {"removeFromClient": "false", "blocklist": "false"})])
+        self.assertEqual((w.queue, w.deleted_torrents, len(w.commands)), ([], [], 1))
+
+        # A week later the torrent is updated with E03.
+        w.episodes[2]["airDateUtc"] = iso(NOW - timedelta(days=1))
+        w.on_grab = default_on_grab
+        w.releases = [release(self.TITLE.replace("E1-2", "E1-3"), eps=(1,))]
+        ou.run_once(ctx)
+        self.assertEqual([g["episodeIds"] for g in w.grabbed], [[101, 102, 103]])
+
+    def test_dry_run_only_explains(self):
+        ctx = self.ctx(dry_run=True)
+        with self.assertLogs("ongoing-updater", "INFO") as logs:
+            ou.run_once(ctx)
+            ou.run_once(ctx, search=False)
+        text = "\n".join(logs.output)
+        self.assertEqual(text.count("імпортував би E02"), 1)  # not at every check
+        self.block([self.IMPORTED], [self.IMPORTED])
+        with self.assertLogs("ongoing-updater", "INFO") as logs:
+            ou.run_once(ctx, search=False)
+        self.assertIn("прибрав би", "\n".join(logs.output))
+        self.assertEqual((self.world.commands, self.world.deleted_queue), ([], []))
+
+    def test_import_is_not_repeated_at_every_check(self):
+        self.world.on_command = None  # Sonarr is still busy
+        ctx = self.ctx()
+        for _ in range(3):
+            ou.run_once(ctx)
+        self.assertEqual((len(self.world.commands), self.world.searches), (1, 0))
+
+    def assert_untouched(self):
+        ou.run_once(self.ctx(), search=False)
+        self.assertEqual((self.world.commands, self.world.deleted_queue), ([], []))
+
+    def test_title_must_include_the_episode(self):
+        for title in ("Harry Potter S01E01 1080p", "Harry Potter (S2E1-2) 1080p", None):
+            with self.subTest(title=title):
+                self.world.history[0]["sourceTitle"] = title
+                self.assert_untouched()
+
+    def test_any_other_objection_is_left_to_the_user(self):
+        self.world.manual_files[1] = self.file(2, self.REFUSED, "Not enough free space")
+        self.assert_untouched()
+        self.block([self.IMPORTED], ["Sample"])
+        self.assert_untouched()
+        self.block()
+        self.assert_untouched()
+
+    def test_unmonitored_episode_is_not_imported(self):
+        self.world.episodes[1]["monitored"] = False
+        self.assert_untouched()
+
+    def test_unfinished_download_is_left_alone(self):
+        for record in self.world.queue:
+            record["status"] = "downloading"
+        self.assert_untouched()
+
+    def test_finished_season_is_left_to_sonarr(self):
+        self.world.episodes = make_episodes(files_upto=1, aired_upto=8, total=8,
+                                            last_air=timedelta(days=400))
+        self.assert_untouched()
+
+    def test_cleanup_can_be_turned_off(self):
+        self.block([self.IMPORTED], [self.IMPORTED])
+        with mock.patch.dict(os.environ, {"CLEANUP_QUEUE": "false"}):
+            self.assert_untouched()
 
 
 class QbittorrentLogin(Base):
