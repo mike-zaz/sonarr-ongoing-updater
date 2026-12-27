@@ -46,7 +46,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 log = logging.getLogger("ongoing-updater")
 UTC = timezone.utc
@@ -155,6 +155,20 @@ DEFAULT_OVERRIDABLE = (
 NEVER_OVERRIDE = ("queue", "history", "blocklist", "blacklist")
 
 
+def parse_topic_ids(value: str) -> list[int | None]:
+    """Topic ids in the order of the chats; None is the General topic.
+
+    General has id 1, but Telegram takes messages for it only without a topic id.
+    """
+    topics: list[int | None] = []
+    for part in value.split(","):
+        part = part.strip()
+        if part and not part.isdecimal():
+            log.warning("TELEGRAM_TOPIC_ID: «%s» не є номером теми, надсилатиму в General", part)
+        topics.append(int(part) if part.isdecimal() and int(part) > 1 else None)
+    return topics
+
+
 class Config:
     def __init__(self) -> None:
         self.sonarr_url = (_env("SONARR_URL") or "").rstrip("/")
@@ -182,6 +196,7 @@ class Config:
         self.telegram_token = _env("TELEGRAM_BOT_TOKEN") or ""
         self.telegram_chat_ids = [c.strip() for c in (_env("TELEGRAM_CHAT_ID") or "").split(",")
                                   if c.strip()]
+        self.telegram_topic_ids = parse_topic_ids(_env("TELEGRAM_TOPIC_ID") or "")
         self.telegram_api = (_env("TELEGRAM_API_URL") or "https://api.telegram.org").rstrip("/")
         self.seerr_url = (_env("SEERR_URL") or "").rstrip("/")
         self.log_level = (_env("LOG_LEVEL", "INFO") or "INFO").upper()
@@ -396,9 +411,11 @@ def _html(text) -> str:
 class Telegram:
     """Sends "new episode" messages, styled like Seerr's (poster + caption + button)."""
 
-    def __init__(self, api_url: str, token: str, chat_ids: list[str]) -> None:
+    def __init__(self, api_url: str, token: str, chat_ids: list[str],
+                 topic_ids: list[int | None] | None = None) -> None:
         self.base = f"{api_url.rstrip('/')}/bot{token}"
-        self.chat_ids = chat_ids
+        topics = list(topic_ids or [])
+        self.targets = list(zip(chat_ids, topics + [None] * len(chat_ids)))
 
     def _post(self, method: str, payload: dict) -> None:
         req = urllib.request.Request(f"{self.base}/{method}", data=json.dumps(payload).encode(),
@@ -416,8 +433,10 @@ class Telegram:
     def send(self, text: str, photo_url: str | None = None,
              button: tuple[str, str] | None = None) -> None:
         markup = {"inline_keyboard": [[{"text": button[0], "url": button[1]}]]} if button else None
-        for chat_id in self.chat_ids:
+        for chat_id, topic_id in self.targets:
             base = {"chat_id": chat_id, "parse_mode": "HTML"}
+            if topic_id:
+                base["message_thread_id"] = topic_id
             with_button = {**base, "reply_markup": markup} if markup else base
             plain = {"text": text, "disable_web_page_preview": True}
             # Poster first; then text only; then without the button (Telegram
@@ -1346,7 +1365,8 @@ def main(argv: list[str] | None = None) -> int:
 
     telegram = None
     if cfg.telegram_token and cfg.telegram_chat_ids:
-        telegram = Telegram(cfg.telegram_api, cfg.telegram_token, cfg.telegram_chat_ids)
+        telegram = Telegram(cfg.telegram_api, cfg.telegram_token, cfg.telegram_chat_ids,
+                            cfg.telegram_topic_ids)
         log.info("Сповіщення в Telegram: увімкнено (%d чат.)", len(cfg.telegram_chat_ids))
     else:
         log.info("Сповіщення в Telegram вимкнено: не задано TELEGRAM_BOT_TOKEN або TELEGRAM_CHAT_ID")

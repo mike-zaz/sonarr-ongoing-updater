@@ -150,6 +150,7 @@ and update with `docker compose up -d --build sonarr-ongoing-updater`.
 | `SONARR_URL`, `SONARR_API_KEY` | required | Sonarr address and API key |
 | `QBIT_URL`, `QBIT_USERNAME`, `QBIT_PASSWORD` | empty | qBittorrent WebUI, used to remove old torrent versions |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | empty | Bot and chat for notifications, the same as in Seerr. Several chats separated by commas |
+| `TELEGRAM_TOPIC_ID` | empty | Topic to post in, if the group has topics. Empty = General. To find the ID, copy the link of the topic: it is the last number in `https://t.me/c/1234567890/42`. For several chats, list the topics in the same order, separated by commas |
 | `SEERR_URL` | empty | External Seerr address for the "Open in Seerr" button |
 | `NOTIFY_ALL_SEASONS` | false | Also announce episodes of seasons that have finished airing |
 | `OTHER_RELEASE_AFTER_HOURS` | 0 | 0 = never take a different release. N = take it once an episode is N hours late |

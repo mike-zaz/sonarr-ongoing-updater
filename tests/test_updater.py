@@ -293,7 +293,8 @@ class Base(unittest.TestCase):
             "TELEGRAM_CHAT_ID": "111", "SEERR_URL": "https://seerr.example",
             "STATE_FILE": os.path.join(self.tmp, "state.json"), "GRAB_WAIT_SECONDS": "3",
         })
-        for name in ("DRY_RUN", "OTHER_RELEASE_AFTER_HOURS", "NOTIFY_ALL_SEASONS"):
+        for name in ("DRY_RUN", "OTHER_RELEASE_AFTER_HOURS", "NOTIFY_ALL_SEASONS",
+                     "TELEGRAM_TOPIC_ID"):
             os.environ.pop(name, None)
 
     def tearDown(self):
@@ -308,7 +309,7 @@ class Base(unittest.TestCase):
                           ou.QBittorrent(cfg.qbit_url, cfg.qbit_user, cfg.qbit_pass),
                           ou.load_state(cfg.state_file), poll_seconds=0.05,
                           telegram=ou.Telegram(cfg.telegram_api, cfg.telegram_token,
-                                               cfg.telegram_chat_ids))
+                                               cfg.telegram_chat_ids, cfg.telegram_topic_ids))
 
 
 class UpdatedTorrentFlow(Base):
@@ -914,6 +915,37 @@ class TelegramFallback(Base):
         os.environ["TELEGRAM_BOT_TOKEN"] = "WRONG"
         with self.assertRaises(ou.ApiError):
             self.ctx().telegram.send("hi")
+
+
+class TelegramTopics(Base):
+    def sent_to(self, chats, topics):
+        self.world.telegram = []
+        os.environ.update({"TELEGRAM_CHAT_ID": chats, "TELEGRAM_TOPIC_ID": topics})
+        self.ctx().telegram.send("hi", "https://img/x.jpg")
+        return [(b["chat_id"], b.get("message_thread_id", "General")) for _, b in self.world.telegram]
+
+    def test_topic_of_each_chat(self):
+        cases = [("-100", "42", [("-100", 42)]),
+                 ("-100", "", [("-100", "General")]),
+                 ("-100", "1", [("-100", "General")]),  # Telegram rejects the id of General
+                 ("-100,-200", "42", [("-100", 42), ("-200", "General")]),
+                 ("-100, -200", ", 7", [("-100", "General"), ("-200", 7)]),
+                 ("-100", "42,43", [("-100", 42)])]
+        for chats, topics, expected in cases:
+            with self.subTest(chats=chats, topics=topics):
+                self.assertEqual(self.sent_to(chats, topics), expected)
+
+    def test_wrong_topic_id_is_reported(self):
+        with self.assertLogs("ongoing-updater", "WARNING") as logs:
+            self.assertEqual(self.sent_to("-100", "OnGoing"), [("-100", "General")])
+        self.assertIn("OnGoing", logs.output[0])
+
+    def test_simpler_message_stays_in_the_topic(self):
+        self.world.photo_fails = self.world.button_fails = True
+        os.environ["TELEGRAM_TOPIC_ID"] = "42"
+        self.ctx().telegram.send("hi", "https://img/x.jpg", ("Відкрити", "http://localhost/tv/1"))
+        [(method, body)] = self.world.telegram
+        self.assertEqual((method, body["message_thread_id"]), ("sendMessage", 42))
 
 
 class Cli(Base):

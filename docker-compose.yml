@@ -18,6 +18,8 @@ services:
       # Same bot and chat as in Seerr → Settings → Notifications → Telegram
       TELEGRAM_BOT_TOKEN: "123456:ABC..."
       TELEGRAM_CHAT_ID: "-1001234567890"
+      # Optional: topic of the group to post in (last number of the topic's link)
+      # TELEGRAM_TOPIC_ID: "42"
       SEERR_URL: https://seerr.example.com      # for the "Open in Seerr" button; optional
       INTERVAL_MINUTES: "120"
       # 0 = never switch to a different release (different dub) mid-season
