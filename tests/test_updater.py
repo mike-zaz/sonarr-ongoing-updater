@@ -636,7 +636,7 @@ class BlockedBySonarr(Base):
         w, ctx = self.world, self.ctx()
         ou.run_once(ctx)
         self.assertEqual(len(w.commands), 1)
-        self.assertEqual((w.commands[0]["name"], w.commands[0]["importMode"]), ("ManualImport", "auto"))
+        self.assertEqual((w.commands[0]["name"], w.commands[0]["importMode"]), ("ManualImport", "copy"))
         [sent] = w.commands[0]["files"]
         self.assertEqual(sent, {
             "path": f"/downloads/tv/{self.NAME}/Harry.Potter.2026.S01E02.mkv",

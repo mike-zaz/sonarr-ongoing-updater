@@ -46,7 +46,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 log = logging.getLogger("ongoing-updater")
 UTC = timezone.utc
@@ -298,10 +298,11 @@ class Sonarr:
                              timeout=self.search_timeout) or []
 
     def manual_import(self, files: list[dict]) -> None:
-        # What the Import button of the Manual Import window sends. "auto" copies or
-        # hardlinks while the torrent is seeding, so its own files stay in place.
+        # The same command as the Manual Import window. "copy" is its "Hardlink/Copy".
+        # With "auto" Sonarr moves the files once the torrent has reached its seeding
+        # limit, and the next version of the torrent would download them again.
         self._request("POST", "command",
-                      body={"name": "ManualImport", "files": files, "importMode": "auto"})
+                      body={"name": "ManualImport", "files": files, "importMode": "copy"})
 
     def remove_queue_item(self, queue_id: int) -> None:
         self._request("DELETE", f"queue/{queue_id}",
